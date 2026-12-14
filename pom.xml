@@ -61,6 +61,12 @@
 			<version>2.7.3</version>
 			<scope>test</scope>
 		</dependency>
+		<!-- Used directly: the server runs on NioServer and the frame decoder implements IFrameDecoder -->
+		<dependency>
+			<groupId>us.bringardner.parley</groupId>
+			<artifactId>parley-net</artifactId>
+			<version>${project.version}</version>
+		</dependency>
 		<dependency>
 			<groupId>us.bringardner.parley</groupId>
 			<artifactId>parley-core</artifactId>
