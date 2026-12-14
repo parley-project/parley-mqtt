@@ -1,0 +1,1049 @@
+/**
+ * Copyright 1998-2026 Tony Bringardner
+ *
+ *   Licensed under the Apache License, Version 2.0 (the "License");
+ *   you may not use this file except in compliance with the License.
+ *   You may obtain a copy of the License at
+ *
+ *       http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *   Unless required by applicable law or agreed to in writing, software
+ *   distributed under the License is distributed on an "AS IS" BASIS,
+ *   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *   See the License for the specific language governing permissions and
+ *   limitations under the License.
+ *
+ *	@author Tony Bringardner
+ */
+package us.bringardner.parley.mqtt;
+
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import us.bringardner.parley.core.NamedExecutors;
+import us.bringardner.parley.core.NamedThreadFactory;
+import us.bringardner.parley.core.SecureBaseObject;
+import us.bringardner.parley.core.setting.SettingDescriptor;
+import us.bringardner.parley.core.setting.SettingType;
+import us.bringardner.parley.core.util.Durations;
+import us.bringardner.parley.mqtt.codec.MqttDecoder;
+import us.bringardner.parley.mqtt.codec.MqttFrameDecoder;
+import us.bringardner.parley.mqtt.packet.ConnAckPacket;
+import us.bringardner.parley.mqtt.packet.ConnectPacket;
+import us.bringardner.parley.mqtt.packet.ConnectReturnCode;
+import us.bringardner.parley.mqtt.packet.DisconnectPacket;
+import us.bringardner.parley.mqtt.packet.MqttPacket;
+import us.bringardner.parley.mqtt.packet.PingReqPacket;
+import us.bringardner.parley.mqtt.packet.PubAckPacket;
+import us.bringardner.parley.mqtt.packet.PubCompPacket;
+import us.bringardner.parley.mqtt.packet.PubRecPacket;
+import us.bringardner.parley.mqtt.packet.PubRelPacket;
+import us.bringardner.parley.mqtt.packet.PublishPacket;
+import us.bringardner.parley.mqtt.packet.SubAckPacket;
+import us.bringardner.parley.mqtt.packet.SubscribePacket;
+import us.bringardner.parley.mqtt.packet.Subscription;
+import us.bringardner.parley.mqtt.packet.UnsubAckPacket;
+import us.bringardner.parley.mqtt.packet.UnsubscribePacket;
+import us.bringardner.parley.mqtt.session.ClientState;
+import us.bringardner.parley.mqtt.session.MemoryClientState;
+import us.bringardner.parley.mqtt.session.OutboundMessage;
+import us.bringardner.parley.net.nio.INioConnection;
+import us.bringardner.parley.net.nio.INioHandler;
+import us.bringardner.parley.net.nio.NioClient;
+
+/**
+ * An MQTT 3.1.1 client on parley-net's {@link NioClient}.
+ * <p>
+ * <b>Calls.</b> {@link #connect()}, {@link #publish}, {@link #subscribe} and {@link #unsubscribe} return a future that completes
+ * when the broker answers (CONNACK, PUBACK or PUBCOMP, SUBACK, UNSUBACK; a QoS 0 publish when it is written). The methods with the
+ * suffix AndWait call the future and wait for it up to the response timeout; they hold no logic of their own, and they may not be
+ * called from a listener (they throw IllegalStateException), which would stop the thread that delivers the answer.
+ * <p>
+ * <b>Messages</b> come to one {@link MqttMessageListener}; the application sorts them by topic. A QoS 1 or 2 message is
+ * acknowledged after the listener returns.
+ * <p>
+ * <b>State.</b> What the client must remember for QoS 1 and 2 is in a {@link ClientState}, in memory unless another is given.
+ * With clean session off, a reconnect sends again what was not completed, with DUP set. With clean session on, the state ends
+ * with each connection.
+ * <p>
+ * <b>Reconnect</b> is off unless the {@value #PROPERTY_RECONNECT} setting is true. A connection that was working, or an automatic
+ * attempt, that fails is tried again after a growing delay. A first {@link #connect()} that fails, or one the broker refuses,
+ * is not retried. After an automatic reconnect with a clean session (or a broker that lost the session) the client subscribes
+ * again to what it had subscribed to.
+ * <p>
+ * Settings have the prefix {@value #PROPERTY_PREFIX}; TLS is the base object's {@code secure} setting and SSL context.
+ *
+ * @author Tony Bringardner
+ */
+public class MqttClient extends SecureBaseObject implements AutoCloseable {
+
+	public static final String PROPERTY_PREFIX = "parley.mqtt.client";
+
+	public static final String PROPERTY_HOST = "host";
+	public static final String DEFAULT_HOST = "localhost";
+	public static final String PROPERTY_PORT = "port";
+	public static final int DEFAULT_PORT = 1883;
+	/** Setting: the client ID; empty asks the broker to make one, which it does only for a clean session */
+	public static final String PROPERTY_CLIENT_ID = "clientId";
+	public static final String DEFAULT_CLIENT_ID = "";
+	public static final String PROPERTY_CLEAN_SESSION = "cleanSession";
+	public static final boolean DEFAULT_CLEAN_SESSION = true;
+	/** Setting: how long the connection may be silent before the client sends PINGREQ; 0 turns keep alive off */
+	public static final String PROPERTY_KEEP_ALIVE = "keepAlive";
+	public static final long DEFAULT_KEEP_ALIVE = 60000;
+	public static final String PROPERTY_USER_NAME = "userName";
+	public static final String PROPERTY_PASSWORD = "password";
+	public static final String PROPERTY_CONNECT_TIMEOUT = "connectTimeout";
+	public static final long DEFAULT_CONNECT_TIMEOUT = 30000;
+	/** Setting: how long the AndWait methods wait for the broker */
+	public static final String PROPERTY_RESPONSE_TIMEOUT = "responseTimeout";
+	public static final long DEFAULT_RESPONSE_TIMEOUT = 30000;
+	public static final String PROPERTY_RECONNECT = "reconnect";
+	public static final boolean DEFAULT_RECONNECT = false;
+	public static final String PROPERTY_RECONNECT_INITIAL_DELAY = "reconnectInitialDelay";
+	public static final long DEFAULT_RECONNECT_INITIAL_DELAY = 1000;
+	public static final String PROPERTY_RECONNECT_MAX_DELAY = "reconnectMaxDelay";
+	public static final long DEFAULT_RECONNECT_MAX_DELAY = 60000;
+
+	private static final ThreadLocal<Boolean> IN_LISTENER = new ThreadLocal<>();
+
+	private final NioClient nio = new NioClient("mqtt-client");
+	private final Object lock = new Object();
+	private final Map<String, Integer> subscriptions = new ConcurrentHashMap<>();
+	private volatile ClientState state = new MemoryClientState();
+	private volatile MqttMessageListener messageListener;
+	private volatile MqttConnectionListener connectionListener = new MqttConnectionListener() {
+	};
+
+	private ExecutorService handlers;
+	private ScheduledExecutorService timer;
+	private Connection current;
+	private ScheduledFuture<?> reconnectTask;
+	private boolean wantConnected;
+	private int reconnectAttempts;
+	private boolean closed;
+
+	private String host;
+	private Integer port;
+	private String clientId;
+	private Boolean cleanSession;
+	private Long keepAlive;
+	private String userName;
+	private String password;
+	private Long connectTimeout;
+	private Long responseTimeout;
+	private Boolean reconnect;
+	private Long reconnectInitialDelay;
+	private Long reconnectMaxDelay;
+	private ConnectPacket.Builder willSource;
+
+	public MqttClient() {
+		setPropertyPrefix(PROPERTY_PREFIX);
+	}
+
+	/** @return a client with these settings, the way short programs and tests make one */
+	public static MqttClient create(String host, int port, String clientId) {
+		MqttClient c = new MqttClient();
+		c.setHost(host);
+		c.setPort(port);
+		c.setClientId(clientId);
+		return c;
+	}
+
+	// ------------------------------------------------------------------ the pieces a caller may change
+
+	/** @return the underlying client, for its TLS and socket settings */
+	public NioClient getNioClient() {
+		return nio;
+	}
+
+	/** Sets where QoS 1 and 2 state is kept; before the first connect */
+	public void setClientState(ClientState state) {
+		if (state == null) {
+			throw new IllegalArgumentException("state is required");
+		}
+		this.state = state;
+	}
+
+	public ClientState getClientState() {
+		return state;
+	}
+
+	public void setMessageListener(MqttMessageListener listener) {
+		this.messageListener = listener;
+	}
+
+	public void setConnectionListener(MqttConnectionListener listener) {
+		this.connectionListener = listener == null ? new MqttConnectionListener() {
+		} : listener;
+	}
+
+	/**
+	 * Sets the will the broker publishes if this client's connection ends without {@link #disconnect()}; takes effect at the next
+	 * connect. Null removes it.
+	 */
+	public synchronized void setWill(String topicName, byte[] payload, int qos, boolean retain) {
+		if (topicName == null) {
+			willSource = null;
+		} else {
+			willSource = ConnectPacket.builder().will(topicName, payload, qos, retain);
+		}
+	}
+
+	// ------------------------------------------------------------------ calls
+
+	/**
+	 * Connects with the settings.
+	 *
+	 * @return completes with true if the broker still had the client's session, after the unacknowledged messages were sent again
+	 */
+	public CompletableFuture<Boolean> connect() {
+		synchronized (lock) {
+			if (closed) {
+				return failed(new IllegalStateException("The client is closed"));
+			}
+			if (current != null && !current.ended) {
+				return failed(new IllegalStateException("The client is connected or connecting"));
+			}
+			wantConnected = true;
+			reconnectAttempts = 0;
+			return startConnection(false).connAck;
+		}
+	}
+
+	/**
+	 * Ends the connection after sending DISCONNECT, so the broker does not publish the will, and stops any reconnect.
+	 *
+	 * @return completes when the connection is closed
+	 */
+	public CompletableFuture<Void> disconnect() {
+		Connection c;
+		synchronized (lock) {
+			wantConnected = false;
+			if (reconnectTask != null) {
+				reconnectTask.cancel(false);
+				reconnectTask = null;
+			}
+			c = current;
+			if (c == null || c.ended) {
+				return CompletableFuture.completedFuture(null);
+			}
+			c.userClosed = true;
+		}
+		if (c.accepted) {
+			try {
+				c.send(new DisconnectPacket());
+			} catch (IOException e) {
+				// the connection is going anyway
+			}
+		}
+		if (c.con != null) {
+			c.con.closeAfterFlush();
+		} else {
+			c.lost(null);
+		}
+		return c.closedFuture;
+	}
+
+	/**
+	 * Publishes a message.
+	 *
+	 * @param qos 0, 1 or 2
+	 * @return completes when the broker has the message at the QoS asked for (PUBACK or PUBCOMP; at once for QoS 0, once written)
+	 * @throws IllegalArgumentException for a QoS or a topic name that is not valid
+	 */
+	public CompletableFuture<Void> publish(String topicName, byte[] payload, int qos, boolean retain) {
+		if (qos < 0 || qos > 2) {
+			throw new IllegalArgumentException("QoS is 0, 1 or 2: " + qos);
+		}
+		if (topicName == null || topicName.isEmpty() || topicName.indexOf('+') >= 0 || topicName.indexOf('#') >= 0
+				|| topicName.indexOf('\0') >= 0) {
+			throw new IllegalArgumentException("Not a topic name (it may not be empty or have + or #): " + topicName);
+		}
+		byte[] data = payload == null ? new byte[0] : payload;
+		Connection c = established();
+		if (c == null) {
+			return failed(new IllegalStateException("The client is not connected"));
+		}
+		if (qos == 0) {
+			try {
+				c.send(new PublishPacket(false, 0, retain, topicName, 0, data));
+				return CompletableFuture.completedFuture(null);
+			} catch (IOException e) {
+				return failed(e);
+			}
+		}
+		OutboundMessage m;
+		try {
+			m = state.begin(topicName, data, qos, retain);
+		} catch (IllegalStateException e) {
+			return failed(e);
+		}
+		try {
+			c.send(new PublishPacket(false, qos, retain, topicName, m.getPacketId(), data));
+		} catch (IOException e) {
+			// kept: it is sent again after a reconnect, and its future fails if the connection is not kept
+			c.closeQuietly();
+		}
+		return m.getCompletion();
+	}
+
+	public CompletableFuture<Void> publish(String topicName, String text, int qos, boolean retain) {
+		return publish(topicName, text.getBytes(StandardCharsets.UTF_8), qos, retain);
+	}
+
+	/**
+	 * Subscribes
+	 *
+	 * @return completes with the QoS granted to each subscription, 0x80 for one the broker refused
+	 */
+	public CompletableFuture<List<Integer>> subscribe(List<Subscription> subs) {
+		if (subs == null || subs.isEmpty()) {
+			throw new IllegalArgumentException("Nothing to subscribe to");
+		}
+		Connection c = established();
+		if (c == null) {
+			return failed(new IllegalStateException("The client is not connected"));
+		}
+		return c.subscribe(new ArrayList<>(subs));
+	}
+
+	public CompletableFuture<List<Integer>> subscribe(String topicFilter, int qos) {
+		return subscribe(List.of(new Subscription(topicFilter, qos)));
+	}
+
+	public CompletableFuture<Void> unsubscribe(List<String> topicFilters) {
+		if (topicFilters == null || topicFilters.isEmpty()) {
+			throw new IllegalArgumentException("Nothing to unsubscribe from");
+		}
+		Connection c = established();
+		if (c == null) {
+			return failed(new IllegalStateException("The client is not connected"));
+		}
+		return c.unsubscribe(new ArrayList<>(topicFilters));
+	}
+
+	public CompletableFuture<Void> unsubscribe(String topicFilter) {
+		return unsubscribe(List.of(topicFilter));
+	}
+
+	/** @return true while the broker has accepted the connection and it has not ended */
+	public boolean isConnected() {
+		return established() != null;
+	}
+
+	// ------------------------------------------------------------------ the AndWait methods
+
+	/** @return true if the broker still had the client's session */
+	public boolean connectAndWait() throws IOException {
+		return await(connect());
+	}
+
+	public void disconnectAndWait() throws IOException {
+		await(disconnect());
+	}
+
+	public void publishAndWait(String topicName, byte[] payload, int qos, boolean retain) throws IOException {
+		await(publish(topicName, payload, qos, retain));
+	}
+
+	public void publishAndWait(String topicName, String text, int qos, boolean retain) throws IOException {
+		await(publish(topicName, text, qos, retain));
+	}
+
+	public List<Integer> subscribeAndWait(String topicFilter, int qos) throws IOException {
+		return await(subscribe(topicFilter, qos));
+	}
+
+	public List<Integer> subscribeAndWait(List<Subscription> subs) throws IOException {
+		return await(subscribe(subs));
+	}
+
+	public void unsubscribeAndWait(String topicFilter) throws IOException {
+		await(unsubscribe(topicFilter));
+	}
+
+	private <T> T await(CompletableFuture<T> f) throws IOException {
+		if (IN_LISTENER.get() != null) {
+			throw new IllegalStateException("A listener may not wait for the broker: use the method that returns a future");
+		}
+		try {
+			return f.get(getResponseTimeout(), TimeUnit.MILLISECONDS);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new InterruptedIOException("Interrupted while waiting for the broker");
+		} catch (TimeoutException e) {
+			SocketTimeoutException ste = new SocketTimeoutException("The broker did not answer in " + getResponseTimeout() + " ms");
+			ste.initCause(e);
+			throw ste;
+		} catch (ExecutionException e) {
+			Throwable cause = e.getCause();
+			if (cause instanceof IOException) {
+				throw (IOException) cause;
+			}
+			if (cause instanceof RuntimeException) {
+				throw (RuntimeException) cause;
+			}
+			throw new IOException(String.valueOf(cause), cause);
+		}
+	}
+
+	private static <T> CompletableFuture<T> failed(Throwable t) {
+		CompletableFuture<T> f = new CompletableFuture<>();
+		f.completeExceptionally(t);
+		return f;
+	}
+
+	/**
+	 * Disconnects, waiting a little for the broker to be told, and releases the client's threads. The client can't be used again.
+	 */
+	@Override
+	public void close() {
+		try {
+			disconnect().get(5, TimeUnit.SECONDS);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		} catch (ExecutionException | TimeoutException | RuntimeException e) {
+			logDebug(() -> "Closing without a clean disconnect: " + e);
+		}
+		ExecutorService h;
+		ScheduledExecutorService t;
+		synchronized (lock) {
+			closed = true;
+			h = handlers;
+			t = timer;
+			handlers = null;
+			timer = null;
+		}
+		if (t != null) {
+			t.shutdownNow();
+		}
+		nio.close();
+		if (h != null) {
+			h.shutdown();
+			try {
+				if (!h.awaitTermination(10, TimeUnit.SECONDS)) {
+					h.shutdownNow();
+				}
+			} catch (InterruptedException e) {
+				h.shutdownNow();
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	// ------------------------------------------------------------------ connections
+
+	private Connection established() {
+		Connection c = current;
+		return c != null && c.accepted && !c.ended ? c : null;
+	}
+
+	/** Holds lock */
+	private Connection startConnection(boolean automatic) {
+		if (handlers == null) {
+			handlers = Executors.newFixedThreadPool(2, NamedThreadFactory.numbered("mqtt-client-handler-"));
+		}
+		if (timer == null) {
+			timer = NamedExecutors.singleThreadScheduled("mqtt-client-timer");
+		}
+		Connection c = new Connection(automatic);
+		current = c;
+		try {
+			nio.setSecure(isSecure());
+			if (isSecure()) {
+				nio.setSSLContext(getSSLContext());
+			}
+			nio.setConnectTimeout((int) Math.min(Integer.MAX_VALUE, getConnectTimeout()));
+			nio.setHandlerExecutor(handlers);
+			nio.setDecoderFactory(MqttFrameDecoder::new);
+			nio.connect(getHost(), getPort(), c).whenComplete((con, error) -> {
+				if (error != null) {
+					c.lost(error instanceof java.util.concurrent.CompletionException && error.getCause() != null ? error.getCause() : error);
+				}
+			});
+		} catch (IOException | RuntimeException e) {
+			c.lost(e);
+		}
+		return c;
+	}
+
+	private void scheduleReconnect() {
+		synchronized (lock) {
+			if (!wantConnected || closed || timer == null) {
+				return;
+			}
+			long initial = Math.max(1, getReconnectInitialDelay());
+			long max = Math.max(initial, getReconnectMaxDelay());
+			long delay = initial;
+			for (int i = 0; i < reconnectAttempts && delay < max; i++) {
+				delay = Math.min(max, delay * 2);
+			}
+			reconnectAttempts++;
+			// plus or minus a fifth, so many clients that lost one broker do not all return at the same moment
+			long jitter = (long) (delay * 0.2);
+			long wait = jitter > 0 ? delay - jitter + ThreadLocalRandom.current().nextLong(2 * jitter + 1) : delay;
+			final long shown = wait;
+			logDebug(() -> "Reconnecting in " + shown + " ms");
+			reconnectTask = timer.schedule(() -> {
+				synchronized (lock) {
+					reconnectTask = null;
+					if (!wantConnected || closed || (current != null && !current.ended)) {
+						return;
+					}
+					startConnection(true);
+				}
+			}, wait, TimeUnit.MILLISECONDS);
+		}
+	}
+
+	private class Pending<T> {
+		final CompletableFuture<T> future = new CompletableFuture<>();
+		final List<Subscription> subscriptions;
+		final List<String> topicFilters;
+
+		Pending(List<Subscription> subscriptions, List<String> topicFilters) {
+			this.subscriptions = subscriptions;
+			this.topicFilters = topicFilters;
+		}
+	}
+
+	/** One attempt at a connection, from its start to its end */
+	private class Connection implements INioHandler {
+		final boolean automatic;
+		final CompletableFuture<Boolean> connAck = new CompletableFuture<>();
+		final CompletableFuture<Void> closedFuture = new CompletableFuture<>();
+		final Map<Integer, Pending<List<Integer>>> subs = new ConcurrentHashMap<>();
+		final Map<Integer, Pending<Void>> unsubs = new ConcurrentHashMap<>();
+		final MqttDecoder decoder = new MqttDecoder();
+		volatile INioConnection con;
+		volatile boolean accepted;
+		volatile boolean refused;
+		volatile boolean ended;
+		volatile boolean userClosed;
+		volatile long lastSent = System.currentTimeMillis();
+		volatile long pingSent;
+		volatile Throwable lastError;
+		ScheduledFuture<?> pinger;
+		boolean cleanSession;
+
+		Connection(boolean automatic) {
+			this.automatic = automatic;
+		}
+
+		void send(MqttPacket p) throws IOException {
+			INioConnection c = con;
+			if (c == null || !c.isOpen()) {
+				throw new IOException("The connection is closed");
+			}
+			c.write(MqttBroker.bytes(p));
+			lastSent = System.currentTimeMillis();
+		}
+
+		void closeQuietly() {
+			INioConnection c = con;
+			if (c != null) {
+				c.close();
+			}
+		}
+
+		CompletableFuture<List<Integer>> subscribe(List<Subscription> list) {
+			int id;
+			try {
+				id = state.reserveId();
+			} catch (IllegalStateException e) {
+				return failed(e);
+			}
+			Pending<List<Integer>> p = new Pending<>(list, null);
+			subs.put(id, p);
+			try {
+				send(new SubscribePacket(id, list));
+			} catch (IOException e) {
+				subs.remove(id);
+				state.releaseId(id);
+				return failed(e);
+			}
+			return p.future;
+		}
+
+		CompletableFuture<Void> unsubscribe(List<String> filters) {
+			int id;
+			try {
+				id = state.reserveId();
+			} catch (IllegalStateException e) {
+				return failed(e);
+			}
+			Pending<Void> p = new Pending<>(null, filters);
+			unsubs.put(id, p);
+			try {
+				send(new UnsubscribePacket(id, filters));
+			} catch (IOException e) {
+				unsubs.remove(id);
+				state.releaseId(id);
+				return failed(e);
+			}
+			return p.future;
+		}
+
+		@Override
+		public void onConnect(INioConnection connection) throws Exception {
+			con = connection;
+			ConnectPacket.Builder b = ConnectPacket.builder().clientId(getClientId()).cleanSession(isCleanSession())
+					.keepAliveSeconds(keepAliveSeconds());
+			cleanSession = isCleanSession();
+			String user = getUserName();
+			if (user != null && !user.isEmpty()) {
+				b.userName(user);
+				String pw = getPassword();
+				if (pw != null) {
+					b.password(pw.getBytes(StandardCharsets.UTF_8));
+				}
+			}
+			ConnectPacket will;
+			synchronized (MqttClient.this) {
+				will = willSource == null ? null : willSource.build();
+			}
+			if (will != null) {
+				b.will(will.getWillTopic(), will.getWillMessage(), will.getWillQos(), will.isWillRetain());
+			}
+			send(b.build());
+		}
+
+		@Override
+		public void onMessage(INioConnection connection, ByteBuffer frame) throws Exception {
+			if (ended) {
+				return;
+			}
+			MqttPacket p = decoder.decode(frame);
+			switch (p.getType()) {
+			case CONNACK:
+				connected((ConnAckPacket) p);
+				break;
+			case PUBLISH:
+				received((PublishPacket) p);
+				break;
+			case PUBACK: {
+				OutboundMessage m = state.get(((PubAckPacket) p).getPacketId());
+				if (m != null && m.getQos() == 1) {
+					state.complete(m.getPacketId());
+					m.getCompletion().complete(null);
+				}
+				break;
+			}
+			case PUBREC: {
+				int id = ((PubRecPacket) p).getPacketId();
+				OutboundMessage m = state.get(id);
+				if (m != null) {
+					m.setPubrelSent(true);
+				}
+				send(new PubRelPacket(id));
+				break;
+			}
+			case PUBCOMP: {
+				OutboundMessage m = state.get(((PubCompPacket) p).getPacketId());
+				if (m != null && m.isPubrelSent()) {
+					state.complete(m.getPacketId());
+					m.getCompletion().complete(null);
+				}
+				break;
+			}
+			case PUBREL: {
+				int id = ((PubRelPacket) p).getPacketId();
+				state.release(id);
+				send(new PubCompPacket(id));
+				break;
+			}
+			case SUBACK: {
+				SubAckPacket a = (SubAckPacket) p;
+				Pending<List<Integer>> pending = subs.remove(a.getPacketId());
+				state.releaseId(a.getPacketId());
+				if (pending != null) {
+					List<Integer> codes = a.getReturnCodes();
+					for (int i = 0; i < pending.subscriptions.size() && i < codes.size(); i++) {
+						if (codes.get(i) != SubAckPacket.FAILURE) {
+							subscriptions.put(pending.subscriptions.get(i).getTopicFilter(), pending.subscriptions.get(i).getQos());
+						}
+					}
+					pending.future.complete(codes);
+				}
+				break;
+			}
+			case UNSUBACK: {
+				int id = ((UnsubAckPacket) p).getPacketId();
+				Pending<Void> pending = unsubs.remove(id);
+				state.releaseId(id);
+				if (pending != null) {
+					pending.topicFilters.forEach(subscriptions::remove);
+					pending.future.complete(null);
+				}
+				break;
+			}
+			case PINGRESP:
+				pingSent = 0;
+				break;
+			default:
+				logWarn("The broker sent a " + p.getType() + ", which a broker never sends to a client: closing");
+				connection.close();
+				break;
+			}
+		}
+
+		private void connected(ConnAckPacket a) throws IOException {
+			if (a.getReturnCode() != ConnectReturnCode.ACCEPTED) {
+				refused = true;
+				connAck.completeExceptionally(new IOException("The broker refused the connection: " + a.getReturnCode()));
+				con.close();
+				return;
+			}
+			boolean present = a.isSessionPresent();
+			if (cleanSession) {
+				for (OutboundMessage m : state.clear()) {
+					m.getCompletion().completeExceptionally(new IOException("A clean session ended with the connection"));
+				}
+			}
+			accepted = true;
+			synchronized (lock) {
+				reconnectAttempts = 0;
+			}
+			boolean resubscribe = automatic && (cleanSession || !present) && !subscriptions.isEmpty();
+			if (resubscribe) {
+				List<Subscription> list = new ArrayList<>();
+				new LinkedHashMap<>(subscriptions).forEach((f, q) -> list.add(new Subscription(f, q)));
+				subscribe(list);
+			}
+			for (OutboundMessage m : state.unacknowledged()) {
+				if (m.isPubrelSent()) {
+					send(new PubRelPacket(m.getPacketId()));
+				} else {
+					send(new PublishPacket(true, m.getQos(), m.isRetain(), m.getTopicName(), m.getPacketId(), m.getPayload()));
+				}
+			}
+			startPinger();
+			connAck.complete(present);
+			if (automatic) {
+				callConnectionListener(l -> l.reconnected(present));
+			}
+		}
+
+		private void received(PublishPacket p) throws IOException {
+			boolean deliver = true;
+			if (p.getQos() == 2) {
+				deliver = state.markReceived(p.getPacketId());
+			}
+			if (deliver) {
+				MqttMessageListener l = messageListener;
+				if (l != null) {
+					IN_LISTENER.set(Boolean.TRUE);
+					try {
+						l.messageArrived(p.getTopicName(), p.getPayloadBytes(), p.getQos(), p.isRetain());
+					} catch (RuntimeException e) {
+						logWarn("The message listener failed on " + p.getTopicName() + "; the message is acknowledged anyway", e);
+					} finally {
+						IN_LISTENER.remove();
+					}
+				}
+			}
+			if (p.getQos() == 1) {
+				send(new PubAckPacket(p.getPacketId()));
+			} else if (p.getQos() == 2) {
+				send(new PubRecPacket(p.getPacketId()));
+			}
+		}
+
+		private void startPinger() {
+			// what CONNECT said, in whole seconds, is what the broker holds the client to
+			long every = keepAliveSeconds() * 1000L;
+			if (every <= 0) {
+				return;
+			}
+			long period = Math.max(20, every / 4);
+			synchronized (lock) {
+				if (timer == null || ended) {
+					return;
+				}
+				pinger = timer.scheduleWithFixedDelay(() -> {
+					try {
+						long now = System.currentTimeMillis();
+						if (pingSent != 0 && now - pingSent >= every) {
+							lost(new IOException("The broker did not answer PINGREQ in " + every + " ms"));
+							closeQuietly();
+						} else if (pingSent == 0 && now - lastSent >= every / 2) {
+							pingSent = now;
+							send(new PingReqPacket());
+						}
+					} catch (IOException | RuntimeException e) {
+						lost(e);
+						closeQuietly();
+					}
+				}, period, period, TimeUnit.MILLISECONDS);
+			}
+		}
+
+		@Override
+		public void onIdle(INioConnection connection) {
+			// the client's own keep alive decides
+		}
+
+		@Override
+		public void onError(INioConnection connection, Throwable error) {
+			lastError = error;
+			logWarn("The connection to " + getHost() + ":" + getPort() + " failed: " + error);
+		}
+
+		@Override
+		public void onClose(INioConnection connection) {
+			lost(lastError);
+		}
+
+		/** The connection ended, however it did; called more than once, it acts once */
+		void lost(Throwable cause) {
+			boolean wasAccepted;
+			boolean reconnectWanted;
+			synchronized (lock) {
+				if (ended) {
+					return;
+				}
+				ended = true;
+				wasAccepted = accepted;
+				accepted = false;
+				if (pinger != null) {
+					pinger.cancel(false);
+				}
+				reconnectWanted = !userClosed && !refused && wantConnected && !closed && isReconnect() && (wasAccepted || automatic);
+			}
+			IOException ioe = new IOException(cause == null ? "The connection was closed" : "The connection was lost: " + cause, cause);
+			connAck.completeExceptionally(ioe);
+			subs.values().forEach(p -> p.future.completeExceptionally(ioe));
+			unsubs.values().forEach(p -> p.future.completeExceptionally(ioe));
+			subs.keySet().forEach(state::releaseId);
+			unsubs.keySet().forEach(state::releaseId);
+			subs.clear();
+			unsubs.clear();
+			if (!reconnectWanted) {
+				// nobody will send them again unless the application connects again, so the callers are told
+				for (OutboundMessage m : state.unacknowledged()) {
+					m.getCompletion().completeExceptionally(ioe);
+				}
+				if (cleanSession) {
+					state.clear();
+				}
+			}
+			if (wasAccepted && !userClosed) {
+				final boolean again = reconnectWanted;
+				callConnectionListener(l -> l.connectionLost(cause, again));
+			}
+			closedFuture.complete(null);
+			if (reconnectWanted) {
+				scheduleReconnect();
+			}
+		}
+	}
+
+	private void callConnectionListener(java.util.function.Consumer<MqttConnectionListener> call) {
+		IN_LISTENER.set(Boolean.TRUE);
+		try {
+			call.accept(connectionListener);
+		} catch (RuntimeException e) {
+			logWarn("The connection listener failed", e);
+		} finally {
+			IN_LISTENER.remove();
+		}
+	}
+
+	private int keepAliveSeconds() {
+		long ms = getKeepAlive();
+		return ms <= 0 ? 0 : (int) Math.min(65535, Math.max(1, (ms + 999) / 1000));
+	}
+
+	// ------------------------------------------------------------------ settings
+
+	public String getHost() {
+		String v = host;
+		return v != null ? v : getProperty(propertyName(PROPERTY_HOST), DEFAULT_HOST);
+	}
+
+	public void setHost(String v) {
+		host = v;
+	}
+
+	public int getPort() {
+		Integer v = port;
+		return v != null ? v : getIntProperty(propertyName(PROPERTY_PORT), DEFAULT_PORT);
+	}
+
+	public void setPort(int v) {
+		port = v;
+	}
+
+	public String getClientId() {
+		String v = clientId;
+		return v != null ? v : getProperty(propertyName(PROPERTY_CLIENT_ID), DEFAULT_CLIENT_ID);
+	}
+
+	public void setClientId(String v) {
+		clientId = v;
+	}
+
+	public boolean isCleanSession() {
+		Boolean v = cleanSession;
+		return v != null ? v : getBooleanProperty(propertyName(PROPERTY_CLEAN_SESSION), DEFAULT_CLEAN_SESSION);
+	}
+
+	public void setCleanSession(boolean v) {
+		cleanSession = v;
+	}
+
+	public long getKeepAlive() {
+		Long v = keepAlive;
+		return Math.max(0, v != null ? v : getDuration(propertyName(PROPERTY_KEEP_ALIVE), DEFAULT_KEEP_ALIVE));
+	}
+
+	public void setKeepAlive(long milliseconds) {
+		keepAlive = milliseconds;
+	}
+
+	public String getUserName() {
+		String v = userName;
+		return v != null ? v : getProperty(propertyName(PROPERTY_USER_NAME));
+	}
+
+	public void setUserName(String v) {
+		userName = v;
+	}
+
+	public String getPassword() {
+		String v = password;
+		return v != null ? v : getProperty(propertyName(PROPERTY_PASSWORD));
+	}
+
+	public void setPassword(String v) {
+		password = v;
+	}
+
+	public long getConnectTimeout() {
+		Long v = connectTimeout;
+		return Math.max(0, v != null ? v : getDuration(propertyName(PROPERTY_CONNECT_TIMEOUT), DEFAULT_CONNECT_TIMEOUT));
+	}
+
+	public void setConnectTimeout(long milliseconds) {
+		connectTimeout = milliseconds;
+	}
+
+	public long getResponseTimeout() {
+		Long v = responseTimeout;
+		return Math.max(1, v != null ? v : getDuration(propertyName(PROPERTY_RESPONSE_TIMEOUT), DEFAULT_RESPONSE_TIMEOUT));
+	}
+
+	public void setResponseTimeout(long milliseconds) {
+		responseTimeout = milliseconds;
+	}
+
+	public boolean isReconnect() {
+		Boolean v = reconnect;
+		return v != null ? v : getBooleanProperty(propertyName(PROPERTY_RECONNECT), DEFAULT_RECONNECT);
+	}
+
+	public void setReconnect(boolean v) {
+		reconnect = v;
+	}
+
+	public long getReconnectInitialDelay() {
+		Long v = reconnectInitialDelay;
+		return Math.max(1, v != null ? v : getDuration(propertyName(PROPERTY_RECONNECT_INITIAL_DELAY), DEFAULT_RECONNECT_INITIAL_DELAY));
+	}
+
+	public void setReconnectInitialDelay(long milliseconds) {
+		reconnectInitialDelay = milliseconds;
+	}
+
+	public long getReconnectMaxDelay() {
+		Long v = reconnectMaxDelay;
+		return Math.max(1, v != null ? v : getDuration(propertyName(PROPERTY_RECONNECT_MAX_DELAY), DEFAULT_RECONNECT_MAX_DELAY));
+	}
+
+	public void setReconnectMaxDelay(long milliseconds) {
+		reconnectMaxDelay = milliseconds;
+	}
+
+	/** @return the descriptors of the client's settings (TLS is described by the secure setting of the base object) */
+	public List<SettingDescriptor> getSettingDescriptors() {
+		List<SettingDescriptor> ret = new ArrayList<>();
+		ret.add(SettingDescriptor.builder(PROPERTY_HOST, SettingType.TEXT)
+				.label("Broker host")
+				.description("The name or address of the MQTT broker.")
+				.defaultValue(DEFAULT_HOST)
+				.setter(this::setHost).getter(this::getHost).build());
+		ret.add(SettingDescriptor.builder(PROPERTY_PORT, SettingType.WHOLE_NUMBER)
+				.label("Broker port")
+				.description("The broker's port.")
+				.defaultValue(String.valueOf(DEFAULT_PORT)).min(1).max(65535)
+				.setter(v -> setPort(Integer.parseInt(v.trim()))).getter(() -> String.valueOf(getPort())).build());
+		ret.add(SettingDescriptor.builder(PROPERTY_CLIENT_ID, SettingType.TEXT)
+				.label("Client ID")
+				.description("The ID the broker keeps this client's session under. Empty asks the broker to make one, which it does only with a clean session.")
+				.defaultValue(DEFAULT_CLIENT_ID)
+				.setter(this::setClientId).getter(this::getClientId).build());
+		ret.add(SettingDescriptor.builder(PROPERTY_CLEAN_SESSION, SettingType.TRUE_FALSE)
+				.label("Clean session")
+				.description("True: the broker forgets the client's subscriptions and queued messages when the connection ends. False: it keeps them for the next connection.")
+				.defaultValue(String.valueOf(DEFAULT_CLEAN_SESSION))
+				.setter(v -> setCleanSession(Boolean.parseBoolean(v.trim()))).getter(() -> String.valueOf(isCleanSession())).build());
+		ret.add(SettingDescriptor.builder(PROPERTY_KEEP_ALIVE, SettingType.TIME_SPAN)
+				.label("Keep alive")
+				.description("How long the connection may be silent before the client sends PINGREQ. The broker closes a connection that is silent for one and a half times this. 0 turns it off.")
+				.defaultValue(Durations.format(DEFAULT_KEEP_ALIVE)).min(0)
+				.setter(v -> setKeepAlive(Durations.parse(v))).getter(() -> Durations.format(getKeepAlive())).build());
+		ret.add(SettingDescriptor.builder(PROPERTY_USER_NAME, SettingType.TEXT)
+				.label("User name")
+				.description("The user name sent to the broker. Empty sends none.")
+				.setter(this::setUserName).getter(() -> getUserName() == null ? "" : getUserName()).build());
+		ret.add(SettingDescriptor.builder(PROPERTY_PASSWORD, SettingType.SECRET)
+				.label("Password")
+				.description("The password sent with the user name; a reference to a credential store rather than the password itself.")
+				.setter(this::setPassword).getter(() -> getPassword() == null ? "" : getPassword()).build());
+		ret.add(SettingDescriptor.builder(PROPERTY_CONNECT_TIMEOUT, SettingType.TIME_SPAN)
+				.label("Connect timeout")
+				.description("How long to wait for the connection to the broker to be made.")
+				.defaultValue(Durations.format(DEFAULT_CONNECT_TIMEOUT)).min(0)
+				.setter(v -> setConnectTimeout(Durations.parse(v))).getter(() -> Durations.format(getConnectTimeout())).build());
+		ret.add(SettingDescriptor.builder(PROPERTY_RESPONSE_TIMEOUT, SettingType.TIME_SPAN)
+				.label("Response timeout")
+				.description("How long the AndWait methods wait for the broker to answer.")
+				.defaultValue(Durations.format(DEFAULT_RESPONSE_TIMEOUT)).min(1)
+				.setter(v -> setResponseTimeout(Durations.parse(v))).getter(() -> Durations.format(getResponseTimeout())).build());
+		ret.add(SettingDescriptor.builder(PROPERTY_RECONNECT, SettingType.TRUE_FALSE)
+				.label("Reconnect")
+				.description("Connect again, with growing delays, when a working connection is lost. Messages not yet acknowledged are sent again.")
+				.defaultValue(String.valueOf(DEFAULT_RECONNECT))
+				.setter(v -> setReconnect(Boolean.parseBoolean(v.trim()))).getter(() -> String.valueOf(isReconnect())).build());
+		ret.add(SettingDescriptor.builder(PROPERTY_RECONNECT_INITIAL_DELAY, SettingType.TIME_SPAN)
+				.label("First reconnect delay")
+				.description("The wait before the first attempt to connect again; it doubles for each failure.")
+				.defaultValue(Durations.format(DEFAULT_RECONNECT_INITIAL_DELAY)).min(1).advanced(true)
+				.setter(v -> setReconnectInitialDelay(Durations.parse(v))).getter(() -> Durations.format(getReconnectInitialDelay())).build());
+		ret.add(SettingDescriptor.builder(PROPERTY_RECONNECT_MAX_DELAY, SettingType.TIME_SPAN)
+				.label("Longest reconnect delay")
+				.description("The longest wait between attempts to connect again.")
+				.defaultValue(Durations.format(DEFAULT_RECONNECT_MAX_DELAY)).min(1).advanced(true)
+				.setter(v -> setReconnectMaxDelay(Durations.parse(v))).getter(() -> Durations.format(getReconnectMaxDelay())).build());
+		return Collections.unmodifiableList(ret);
+	}
+}
