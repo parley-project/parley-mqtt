@@ -79,6 +79,10 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 		public int damaged;
 		/** References to message files that are not there */
 		public int missingMessages;
+		/** Client ID to the topic filters and QoS of its session, for every session read; the server builds its topic tree from this */
+		public final Map<String, Map<String, Integer>> subscriptions = new LinkedHashMap<>();
+		/** Client IDs of sessions made with clean session set: they end when the client disconnects, so a broker that starts finds them left over from a crash */
+		public final Set<String> cleanSessions = new HashSet<>();
 
 		@Override
 		public String toString() {
@@ -273,6 +277,12 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 						meta.put(p.session.getClientId(), new int[] { p.records, p.session.liveEntries() });
 					}
 					r.sessions++;
+					if (p.session.isCleanSession()) {
+						r.cleanSessions.add(p.session.getClientId());
+					}
+					if (!p.session.getSubscriptions().isEmpty()) {
+						r.subscriptions.put(p.session.getClientId(), new LinkedHashMap<>(p.session.getSubscriptions()));
+					}
 					for (QueuedReference q : p.session.getQueue().values()) {
 						ref(q.getMessageId());
 						r.references++;

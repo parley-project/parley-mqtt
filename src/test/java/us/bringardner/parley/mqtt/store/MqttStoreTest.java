@@ -294,6 +294,29 @@ class MqttStoreTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "memory", "local" })
+	void scanGivesSubscriptions(String kind) throws Exception {
+		FileSource root = newRoot(kind);
+		MqttStore s = openStore(root, true);
+		s.createSession("a", false);
+		s.createSession("b", false);
+		s.addSubscription("a", "x/+", 1);
+		s.addSubscription("a", "y/#", 0);
+		s.addSubscription("a", "gone", 1);
+		s.removeSubscription("a", "gone");
+		s.close();
+		open.remove(s);
+		MqttStore again = new MqttStore(root, true);
+		MqttStore.ScanResult r = again.open();
+		open.add(again);
+		assertEquals(2, r.sessions);
+		assertEquals(1, r.subscriptions.size()); // b has none
+		assertEquals(1, r.subscriptions.get("a").get("x/+"));
+		assertEquals(0, r.subscriptions.get("a").get("y/#"));
+		assertEquals(2, r.subscriptions.get("a").size());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "memory", "local" })
 	void retainedMessages(String kind) throws Exception {
 		FileSource root = newRoot(kind);
 		MqttStore s = openStore(root, true);
