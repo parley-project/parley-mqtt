@@ -17,6 +17,8 @@
  */
 package us.bringardner.parley.mqtt;
 
+import us.bringardner.parley.mqtt.packet.MqttProperties;
+
 /**
  * Receives the messages the broker sends a client. It is called on a handler thread, one message at a time, in the order the
  * broker sent them; it must not call a blocking method of the client (those throw IllegalStateException). A QoS 1 or 2 message is
@@ -34,4 +36,12 @@ public interface MqttMessageListener {
 	 * @param retain true if this is a retained message sent because of a new subscription
 	 */
 	void messageArrived(String topicName, byte[] payload, int qos, boolean retain);
+
+	/**
+	 * As above, with the MQTT 5.0 properties the publisher sent (content type, response topic, correlation data, user properties,
+	 * and so on); empty for a 3.1.1 connection. A listener that wants them overrides this; the default drops them.
+	 */
+	default void messageArrived(String topicName, byte[] payload, int qos, boolean retain, MqttProperties properties) {
+		messageArrived(topicName, payload, qos, retain);
+	}
 }

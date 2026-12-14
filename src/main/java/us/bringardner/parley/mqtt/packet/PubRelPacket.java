@@ -28,7 +28,12 @@ public class PubRelPacket extends MqttPacket {
 
 	/** @throws IllegalArgumentException if packetId is not 1 to 65535 */
 	public PubRelPacket(int packetId) {
-		super(MqttPacketType.PUBREL);
+		this(packetId, 0, MqttProperties.EMPTY);
+	}
+
+	/** MQTT 5.0: with a reason code and properties */
+	public PubRelPacket(int packetId, int reasonCode, MqttProperties properties) {
+		super(MqttPacketType.PUBREL, reasonCode, properties);
 		this.packetId = requirePacketId(packetId);
 	}
 

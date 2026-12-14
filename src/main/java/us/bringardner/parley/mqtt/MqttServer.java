@@ -90,6 +90,10 @@ public class MqttServer extends NioServer {
 	public static final String PROPERTY_MAX_OFFLINE_SESSIONS = "maxOfflineSessions";
 	public static final int DEFAULT_MAX_OFFLINE_SESSIONS = MqttBrokerOptions.DEFAULT_MAX_OFFLINE_SESSIONS;
 	/** Setting: how often expired sessions are looked for */
+	/** Which protocol versions a client may ask for: "both", "3.1.1" or "5.0" */
+	public static final String PROPERTY_PROTOCOL_VERSIONS = "protocolVersions";
+	public static final String DEFAULT_PROTOCOL_VERSIONS = "both";
+
 	public static final String PROPERTY_SWEEP_INTERVAL = "sweepInterval";
 	public static final long DEFAULT_SWEEP_INTERVAL = 60000;
 
@@ -110,6 +114,7 @@ public class MqttServer extends NioServer {
 	private Long sessionExpiry;
 	private Integer maxOfflineSessions;
 	private Long sweepInterval;
+	private String protocolVersions;
 
 	/** A server that makes its own broker from the dataStore setting */
 	public MqttServer() {
@@ -256,6 +261,32 @@ public class MqttServer extends NioServer {
 
 	public void setMaxOfflineSessions(int v) {
 		maxOfflineSessions = v;
+	}
+
+	/** @return "both", "3.1.1" or "5.0" */
+	public String getProtocolVersions() {
+		String v = protocolVersions;
+		return v != null ? v : getProperty(propertyName(PROPERTY_PROTOCOL_VERSIONS), DEFAULT_PROTOCOL_VERSIONS);
+	}
+
+	/** @throws IllegalArgumentException if the value is not both, 3.1.1 or 5.0 */
+	public void setProtocolVersions(String v) {
+		parseVersions(v);
+		protocolVersions = v.trim();
+	}
+
+	/** @return true if clients may use the protocol level (4 for MQTT 3.1.1, 5 for MQTT 5.0) */
+	public boolean isProtocolSupported(int level) {
+		String v = parseVersions(getProtocolVersions());
+		return level == 4 && !v.equals("5.0") || level == 5 && !v.equals("3.1.1");
+	}
+
+	private static String parseVersions(String v) {
+		String t = v == null ? "" : v.trim().toLowerCase();
+		if (!t.equals("both") && !t.equals("3.1.1") && !t.equals("5.0")) {
+			throw new IllegalArgumentException("protocolVersions is both, 3.1.1 or 5.0, not " + v);
+		}
+		return t;
 	}
 
 	/** @return milliseconds between looks for expired sessions; 0 for none while running */
@@ -461,6 +492,14 @@ public class MqttServer extends NioServer {
 				.advanced(true)
 				.setter(value -> setMaxOfflineSessions(Integer.parseInt(value.trim())))
 				.getter(() -> String.valueOf(getMaxOfflineSessions()))
+				.build());
+		ret.add(SettingDescriptor.builder(PROPERTY_PROTOCOL_VERSIONS, SettingType.CHOICE)
+				.label("MQTT versions accepted")
+				.description("The versions of MQTT a client may ask for on this port: both, 3.1.1 or 5.0. A client that asks for another gets the error the version says.")
+				.defaultValue(DEFAULT_PROTOCOL_VERSIONS)
+				.allowed("both", "3.1.1", "5.0")
+				.setter(value -> setProtocolVersions(value))
+				.getter(this::getProtocolVersions)
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_SWEEP_INTERVAL, SettingType.TIME_SPAN)
 				.label("Look for expired sessions every")

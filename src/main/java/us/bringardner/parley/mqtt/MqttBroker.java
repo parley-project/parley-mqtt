@@ -28,6 +28,13 @@ import us.bringardner.parley.core.BaseObject;
 import us.bringardner.parley.core.cache.ExpiringCache;
 import us.bringardner.parley.core.cache.ExpiringCacheAdapter;
 import us.bringardner.parley.files.FileSource;
+import us.bringardner.parley.mqtt.codec.MqttProtocolException;
+import us.bringardner.parley.mqtt.codec.PropertyBytes;
+import us.bringardner.parley.mqtt.packet.DisconnectPacket;
+import us.bringardner.parley.mqtt.packet.MqttProperties;
+import us.bringardner.parley.mqtt.packet.PropertyId;
+import us.bringardner.parley.mqtt.packet.PropertyScope;
+import us.bringardner.parley.mqtt.packet.ReasonCode;
 import us.bringardner.parley.mqtt.codec.MqttEncoder;
 import us.bringardner.parley.mqtt.packet.MqttPacket;
 import us.bringardner.parley.mqtt.packet.PubAckPacket;
@@ -68,6 +75,10 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 	public static final int MAX_GRANTED_QOS = 2;
 
 	private static final MqttEncoder ENCODER = new MqttEncoder();
+	private static final MqttEncoder ENCODER5 = new MqttEncoder(5);
+	/** The properties of a PUBLISH that are passed on to the subscribers */
+	private static final PropertyId[] FORWARDED = { PropertyId.PAYLOAD_FORMAT_INDICATOR, PropertyId.MESSAGE_EXPIRY_INTERVAL,
+			PropertyId.CONTENT_TYPE, PropertyId.RESPONSE_TOPIC, PropertyId.CORRELATION_DATA, PropertyId.USER_PROPERTY };
 
 	private final MqttStore store;
 	private final MqttBrokerOptions options;
@@ -102,12 +113,49 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 				});
 	}
 
-	/** @return the bytes of a packet, ready to write */
+	/** @return the bytes of a packet of MQTT 3.1.1, ready to write */
 	public static byte[] bytes(MqttPacket packet) {
-		ByteBuffer b = ENCODER.encode(packet);
+		return bytes(packet, 4);
+	}
+
+	/** @return the bytes of a packet of the version (4 or 5), ready to write */
+	public static byte[] bytes(MqttPacket packet, int version) {
+		ByteBuffer b = (version >= 5 ? ENCODER5 : ENCODER).encode(packet);
 		byte[] ret = new byte[b.remaining()];
 		b.get(ret);
 		return ret;
+	}
+
+	/** @return the properties of a PUBLISH that are passed on to subscribers */
+	public static MqttProperties forwarded(MqttProperties props) {
+		return props.only(FORWARDED);
+	}
+
+	/** The PUBLISH to send to a client of the version for a stored message; a 3.1.1 client gets no properties */
+	private PublishPacket publishPacket(int version, StoredMessage m, boolean dup, int qos, boolean retain, int packetId) {
+		MqttProperties props = MqttProperties.EMPTY;
+		if (version >= 5 && m.getProperties().length > 0) {
+			try {
+				props = PropertyBytes.fromBytes(m.getProperties(), PropertyScope.PUBLISH);
+			} catch (MqttProtocolException e) {
+				logWarn("The properties of message " + m.getId() + " can't be read, so they are not sent: " + e.getMessage());
+			}
+		}
+		return new PublishPacket(dup, qos, retain, m.getTopicName(), packetId, m.getPayload(), props);
+	}
+
+	/** Disconnects a client with a reason (MQTT 5.0 clients are told; others are just closed), after what is queued is written */
+	public void disconnect(ClientSession s, int reasonCode) {
+		if (s.getProtocolVersion() >= 5) {
+			try {
+				s.send(bytes(new DisconnectPacket(reasonCode, MqttProperties.EMPTY), 5));
+			} catch (IOException e) {
+				logDebug(() -> "Could not tell " + s + " why it is disconnected: " + e.getMessage());
+			}
+			s.closeAfterFlush();
+		} else {
+			s.close();
+		}
 	}
 
 	private long now() {
@@ -161,7 +209,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 	public synchronized void close() {
 		stopping = true;
 		for (ClientSession s : new ArrayList<>(online.values())) {
-			s.close();
+			disconnect(s, ReasonCode.SERVER_SHUTTING_DOWN.getCode());
 		}
 		online.clear();
 		offline.clear();
@@ -225,12 +273,12 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 		synchronized (connectLock) {
 			old = online.get(id);
 			SessionState state = null;
-			if (session.isCleanSession()) {
+			if (session.isCleanStart()) {
 				discardSession(id);
-				store.createSession(id, true);
+				store.createSession(id, session.isEphemeral());
 				state = new SessionState(id);
 			} else {
-				if (old != null && !old.isCleanSession()) {
+				if (old != null && !old.isEphemeral()) {
 					state = old.getState();
 				} else if (old != null) {
 					// the client that made it had asked for a clean session; it ends with that connection
@@ -239,7 +287,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 					state = offlineState(id);
 				}
 				if (state == null) {
-					store.createSession(id, false);
+					store.createSession(id, session.isEphemeral());
 					state = new SessionState(id);
 				} else {
 					present = true;
@@ -256,7 +304,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 		}
 		if (old != null) {
 			logInfo("The client " + id + " connected again, so its earlier connection is closed");
-			old.close();
+			disconnect(old, ReasonCode.SESSION_TAKEN_OVER.getCode());
 			publishWill(old);
 		}
 		return present;
@@ -277,7 +325,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 				return;
 			}
 			try {
-				if (session.isCleanSession()) {
+				if (session.isEphemeral()) {
 					session.getState().markDeleted();
 					discardSession(id);
 				} else {
@@ -299,7 +347,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 			return;
 		}
 		try {
-			publishInternal(w.getTopicName(), w.getQos(), w.isRetain(), w.getPayload(), null);
+			publishInternal(w.getTopicName(), w.getQos(), w.isRetain(), w.getPayload(), null, forwarded(w.getProperties()), null);
 		} catch (IOException e) {
 			logWarn("Could not publish the will of " + session.getClientId(), e);
 		}
@@ -432,7 +480,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 						st.remove(r);
 						continue;
 					}
-					cs.send(bytes(new PublishPacket(true, r.getQos(), r.isRetain(), m.getTopicName(), r.getPacketId(), m.getPayload())));
+					cs.send(bytes(publishPacket(cs.getProtocolVersion(), m, true, r.getQos(), r.isRetain(), r.getPacketId()), cs.getProtocolVersion()));
 				} else {
 					cs.send(bytes(new PubRelPacket(r.getPacketId())));
 				}
@@ -466,7 +514,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 				int packetId = st.allocatePacketId();
 				store.updateReference(id, r.getMessageId(), ReferenceState.SENT, packetId);
 				st.sent(r, packetId);
-				cs.send(bytes(new PublishPacket(false, r.getQos(), r.isRetain(), m.getTopicName(), packetId, m.getPayload())));
+				cs.send(bytes(publishPacket(cs.getProtocolVersion(), m, false, r.getQos(), r.isRetain(), packetId), cs.getProtocolVersion()));
 			}
 		}
 	}
@@ -519,6 +567,11 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 	public List<Integer> subscribe(ClientSession session, List<Subscription> subscriptions) throws IOException {
 		List<Integer> codes = new ArrayList<>();
 		for (Subscription s : subscriptions) {
+			if (session.getProtocolVersion() >= 5 && s.getTopicFilter().startsWith("$share/")) {
+				// shared subscriptions are not supported yet
+				codes.add(ReasonCode.SHARED_SUBSCRIPTIONS_NOT_SUPPORTED.getCode());
+				continue;
+			}
 			int granted = Math.min(s.getQos(), MAX_GRANTED_QOS);
 			store.addSubscription(session.getClientId(), s.getTopicFilter(), granted);
 			tree.subscribe(session.getClientId(), s.getTopicFilter(), granted);
@@ -527,11 +580,15 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 		return codes;
 	}
 
-	public void unsubscribe(ClientSession session, List<String> topicFilters) throws IOException {
+	/** @return the reason codes for UNSUBACK, one per filter: success, or no subscription existed */
+	public List<Integer> unsubscribe(ClientSession session, List<String> topicFilters) throws IOException {
+		List<Integer> codes = new ArrayList<>();
 		for (String f : topicFilters) {
 			store.removeSubscription(session.getClientId(), f);
-			tree.unsubscribe(session.getClientId(), f);
+			boolean had = tree.unsubscribe(session.getClientId(), f);
+			codes.add(had ? ReasonCode.SUCCESS.getCode() : ReasonCode.NO_SUBSCRIPTION_EXISTED.getCode());
 		}
+		return codes;
 	}
 
 	/**
@@ -542,6 +599,9 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 	 */
 	public void sendRetained(ClientSession session, List<Subscription> subscriptions, List<Integer> granted) throws IOException {
 		for (int i = 0; i < subscriptions.size(); i++) {
+			if (granted.get(i) >= 0x80) {
+				continue;
+			}
 			for (Map.Entry<String, Long> e : retained.match(subscriptions.get(i).getTopicFilter()).entrySet()) {
 				StoredMessage m = store.readMessage(e.getValue());
 				if (m == null) {
@@ -549,7 +609,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 				}
 				int qos = Math.min(granted.get(i), m.getQos());
 				if (qos == 0) {
-					session.sendOptional(bytes(new PublishPacket(false, 0, true, m.getTopicName(), 0, m.getPayload())));
+					session.sendOptional(bytes(publishPacket(session.getProtocolVersion(), m, false, 0, true, 0), session.getProtocolVersion()));
 				} else {
 					enqueue(session.getClientId(), m, qos, true);
 				}
@@ -565,17 +625,23 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 	 * @return the packet to answer with: PUBACK for QoS 1, PUBREC for QoS 2, null for QoS 0
 	 */
 	public MqttPacket publish(ClientSession from, PublishPacket p) throws IOException {
+		MqttProperties props = forwarded(p.getProperties());
 		switch (p.getQos()) {
 		case 0:
-			publishInternal(p.getTopicName(), 0, p.isRetain(), p.getPayloadBytes(), null);
+			publishInternal(p.getTopicName(), 0, p.isRetain(), p.getPayloadBytes(), null, props, from);
 			return null;
-		case 1:
-			publishInternal(p.getTopicName(), 1, p.isRetain(), p.getPayloadBytes(), null);
+		case 1: {
+			int matched = publishInternal(p.getTopicName(), 1, p.isRetain(), p.getPayloadBytes(), null, props, from);
+			if (matched == 0 && from.getProtocolVersion() >= 5) {
+				return new PubAckPacket(p.getPacketId(), ReasonCode.NO_MATCHING_SUBSCRIBERS.getCode(), MqttProperties.EMPTY);
+			}
 			return new PubAckPacket(p.getPacketId());
+		}
 		default:
 			// kept until PUBREL; a repeat of the PUBLISH is not stored again
 			if (!from.getInbound().containsKey(p.getPacketId())) {
-				StoredMessage m = store.putMessage(p.getTopicName(), 2, p.isRetain(), p.getPayloadBytes());
+				StoredMessage m = store.putMessage(p.getTopicName(), 2, p.isRetain(), p.getPayloadBytes(),
+						PropertyBytes.toBytes(props, PropertyScope.PUBLISH));
 				try {
 					store.holdInbound(from.getClientId(), p.getPacketId(), m.getId());
 				} finally {
@@ -598,7 +664,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 			StoredMessage m = store.readMessage(id);
 			try {
 				if (m != null) {
-					publishInternal(m.getTopicName(), m.getQos(), m.isRetain(), m.getPayload(), m);
+					publishInternal(m.getTopicName(), m.getQos(), m.isRetain(), m.getPayload(), m, MqttProperties.EMPTY, from);
 				}
 			} finally {
 				store.releaseInbound(from.getClientId(), packetId);
@@ -613,9 +679,20 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 	 *
 	 * @param stored the message if it is already in the store (the caller then keeps it alive), else null
 	 */
-	private void publishInternal(String topicName, int qos, boolean retain, byte[] payload, StoredMessage stored) throws IOException {
+	private int publishInternal(String topicName, int qos, boolean retain, byte[] payload, StoredMessage stored, MqttProperties props,
+			ClientSession publisher) throws IOException {
 		StoredMessage m = stored;
 		boolean mine = false;
+		int matched = 0;
+		byte[] propBytes = PropertyBytes.toBytes(props, PropertyScope.PUBLISH);
+		MqttProperties sendProps = props;
+		if (stored != null && stored.getProperties().length > 0) {
+			try {
+				sendProps = PropertyBytes.fromBytes(stored.getProperties(), PropertyScope.PUBLISH);
+			} catch (MqttProtocolException e) {
+				sendProps = MqttProperties.EMPTY;
+			}
+		}
 		try {
 			if (retain) {
 				if (payload.length == 0) {
@@ -623,31 +700,33 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 					retained.clear(topicName);
 				} else {
 					if (m == null) {
-						m = store.putMessage(topicName, qos, true, payload);
+						m = store.putMessage(topicName, qos, true, payload, propBytes);
 						mine = true;
 					}
 					store.setRetained(topicName, m.getId());
 					retained.set(topicName, m.getId());
 				}
 			}
-			byte[] qos0 = null;
+			byte[][] qos0 = new byte[6][];
 			for (Map.Entry<String, Integer> e : tree.match(topicName).entrySet()) {
 				int effective = Math.min(e.getValue(), qos);
 				String id = e.getKey();
+				matched++;
 				try {
 					if (effective == 0) {
 						ClientSession s = online.get(id);
 						if (s != null && s.isReady()) {
-							if (qos0 == null) {
-								qos0 = bytes(new PublishPacket(false, 0, false, topicName, 0, payload));
+							int v = s.getProtocolVersion();
+							if (qos0[v] == null) {
+								qos0[v] = bytes(new PublishPacket(false, 0, false, topicName, 0, payload, v >= 5 ? sendProps : MqttProperties.EMPTY), v);
 							}
-							if (!s.sendOptional(qos0)) {
+							if (!s.sendOptional(qos0[v])) {
 								logDebug(() -> "Left a message on " + topicName + " out for " + id + ", which is slow to read");
 							}
 						}
 					} else {
 						if (m == null) {
-							m = store.putMessage(topicName, qos, false, payload);
+							m = store.putMessage(topicName, qos, false, payload, propBytes);
 							mine = true;
 						}
 						enqueue(id, m, effective, false);
@@ -661,6 +740,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 				store.endPublish(m.getId());
 			}
 		}
+		return matched;
 	}
 
 	/** Queues a message for a client, connected or not, and sends it if the client is connected and has room */

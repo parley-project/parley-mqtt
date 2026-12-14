@@ -27,4 +27,14 @@ public class DisconnectPacket extends MqttPacket {
 	public DisconnectPacket() {
 		super(MqttPacketType.DISCONNECT);
 	}
+
+	/** MQTT 5.0: with a reason code and properties */
+	public DisconnectPacket(int reasonCode, MqttProperties properties) {
+		super(MqttPacketType.DISCONNECT, reasonCode, properties);
+	}
+
+	@Override
+	public String toString() {
+		return "DISCONNECT" + (getReasonCode() != 0 ? " reason=0x" + Integer.toHexString(getReasonCode()) : "");
+	}
 }

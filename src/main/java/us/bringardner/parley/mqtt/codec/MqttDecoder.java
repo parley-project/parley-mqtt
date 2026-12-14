@@ -27,6 +27,9 @@ import us.bringardner.parley.mqtt.packet.ConnectReturnCode;
 import us.bringardner.parley.mqtt.packet.DisconnectPacket;
 import us.bringardner.parley.mqtt.packet.MqttPacket;
 import us.bringardner.parley.mqtt.packet.MqttPacketType;
+import us.bringardner.parley.mqtt.packet.MqttProperties;
+import us.bringardner.parley.mqtt.packet.PropertyScope;
+import us.bringardner.parley.mqtt.packet.ReasonCode;
 import us.bringardner.parley.mqtt.packet.PingReqPacket;
 import us.bringardner.parley.mqtt.packet.PingRespPacket;
 import us.bringardner.parley.mqtt.packet.PubAckPacket;
@@ -49,6 +52,37 @@ import us.bringardner.parley.mqtt.packet.UnsubscribePacket;
  * @author Tony Bringardner
  */
 public class MqttDecoder {
+
+	/** The protocol level of MQTT 3.1.1 */
+	public static final int VERSION_3_1_1 = 4;
+	/** The protocol level of MQTT 5.0 */
+	public static final int VERSION_5 = 5;
+
+	private final int version;
+
+	/** A decoder for MQTT 3.1.1; a CONNECT of either version is decoded whatever the version of the decoder */
+	public MqttDecoder() {
+		this(VERSION_3_1_1);
+	}
+
+	/**
+	 * @param version 4 for MQTT 3.1.1 or 5 for MQTT 5.0: the version of every packet but CONNECT, which says its own
+	 * @throws IllegalArgumentException for another version
+	 */
+	public MqttDecoder(int version) {
+		if (version != VERSION_3_1_1 && version != VERSION_5) {
+			throw new IllegalArgumentException("The protocol version is 4 or 5: " + version);
+		}
+		this.version = version;
+	}
+
+	public int getVersion() {
+		return version;
+	}
+
+	private boolean v5() {
+		return version == VERSION_5;
+	}
 
 	/**
 	 * @param frame exactly one packet, from its first byte, as MqttFrameDecoder returns it; the
@@ -92,13 +126,10 @@ public class MqttDecoder {
 		case PUBLISH:
 			return decodePublish(flags, body);
 		case PUBACK:
-			return new PubAckPacket(Wire.readShort(body, "the packet identifier"));
 		case PUBREC:
-			return new PubRecPacket(Wire.readShort(body, "the packet identifier"));
 		case PUBREL:
-			return new PubRelPacket(Wire.readShort(body, "the packet identifier"));
 		case PUBCOMP:
-			return new PubCompPacket(Wire.readShort(body, "the packet identifier"));
+			return decodeAck(type, body);
 		case SUBSCRIBE:
 			return decodeSubscribe(body);
 		case SUBACK:
@@ -106,13 +137,13 @@ public class MqttDecoder {
 		case UNSUBSCRIBE:
 			return decodeUnsubscribe(body);
 		case UNSUBACK:
-			return new UnsubAckPacket(Wire.readShort(body, "the packet identifier"));
+			return decodeUnsubAck(body);
 		case PINGREQ:
 			return new PingReqPacket();
 		case PINGRESP:
 			return new PingRespPacket();
 		case DISCONNECT:
-			return new DisconnectPacket();
+			return decodeDisconnect(body);
 		default:
 			throw new MqttProtocolException("Unknown packet type " + type);
 		}
@@ -124,7 +155,8 @@ public class MqttDecoder {
 			throw new MqttProtocolException("The protocol name is " + name + ", not MQTT (MQTT-3.1.2-1)");
 		}
 		ConnectPacket.Builder b = ConnectPacket.builder();
-		b.protocolLevel(Wire.readByte(in, "the protocol level"));
+		int level = Wire.readByte(in, "the protocol level");
+		b.protocolLevel(level);
 		int cf = Wire.readByte(in, "the connect flags");
 		if ((cf & 0x01) != 0) {
 			throw new MqttProtocolException("The reserved connect flag is set (MQTT-3.1.2-3)");
@@ -145,8 +177,14 @@ public class MqttDecoder {
 			throw new MqttProtocolException("The password flag is set without the user name flag (MQTT-3.1.2-22)");
 		}
 		b.keepAliveSeconds(Wire.readShort(in, "the keep alive"));
+		if (level == VERSION_5) {
+			b.properties(PropertyCodec.decode(in, PropertyScope.CONNECT));
+		}
 		b.clientId(Wire.readString(in, "the client identifier"));
 		if (willFlag) {
+			if (level == VERSION_5) {
+				b.willProperties(PropertyCodec.decode(in, PropertyScope.WILL));
+			}
 			String topic = Wire.readString(in, "the will topic");
 			byte[] message = Wire.readBinary(in, "the will message");
 			b.will(topic, message, willQos, willRetain);
@@ -166,6 +204,12 @@ public class MqttDecoder {
 			throw new MqttProtocolException("Reserved connect acknowledge flags are set (MQTT-3.2.2-1)");
 		}
 		int code = Wire.readByte(in, "the return code");
+		if (v5()) {
+			if (!ReasonCode.isAllowed(code, MqttPacketType.CONNACK)) {
+				throw new MqttProtocolException("The CONNACK reason code 0x" + Integer.toHexString(code) + " is not defined");
+			}
+			return new ConnAckPacket((ackFlags & 1) != 0, code, PropertyCodec.decode(in, PropertyScope.CONNACK));
+		}
 		ConnectReturnCode rc = ConnectReturnCode.forCode(code);
 		if (rc == null) {
 			throw new MqttProtocolException("The CONNACK return code " + code + " is reserved");
@@ -182,40 +226,107 @@ public class MqttDecoder {
 		}
 		String topic = Wire.readString(in, "the topic name");
 		int id = qos > 0 ? Wire.readShort(in, "the packet identifier") : 0;
+		MqttProperties props = v5() ? PropertyCodec.decode(in, PropertyScope.PUBLISH) : MqttProperties.EMPTY;
 		byte[] payload = new byte[in.remaining()];
 		in.get(payload);
-		return new PublishPacket(dup, qos, retain, topic, id, payload);
+		return new PublishPacket(dup, qos, retain, topic, id, payload, props);
 	}
 
 	private MqttPacket decodeSubscribe(ByteBuffer in) throws MqttProtocolException {
 		int id = Wire.readShort(in, "the packet identifier");
+		MqttProperties props = v5() ? PropertyCodec.decode(in, PropertyScope.SUBSCRIBE) : MqttProperties.EMPTY;
 		List<Subscription> list = new ArrayList<>();
 		while (in.hasRemaining()) {
 			String filter = Wire.readString(in, "a topic filter");
-			int qos = Wire.readByte(in, "the requested QoS");
-			if ((qos & 0xfc) != 0) {
-				throw new MqttProtocolException("The reserved bits of the requested QoS are set (MQTT-3.8.3-4)");
+			int opts = Wire.readByte(in, "the subscription options");
+			if (v5()) {
+				if ((opts & 0xc0) != 0) {
+					throw new MqttProtocolException("The reserved bits of the subscription options are set (MQTT-3.8.3-5)");
+				}
+				int qos = opts & 3;
+				int rh = (opts >> 4) & 3;
+				if (qos == 3 || rh == 3) {
+					throw new MqttProtocolException("The QoS or the retain handling of the subscription options is 3");
+				}
+				list.add(new Subscription(filter, qos, (opts & 4) != 0, (opts & 8) != 0, rh));
+			} else {
+				if ((opts & 0xfc) != 0) {
+					throw new MqttProtocolException("The reserved bits of the requested QoS are set (MQTT-3.8.3-4)");
+				}
+				list.add(new Subscription(filter, opts));
 			}
-			list.add(new Subscription(filter, qos));
 		}
-		return new SubscribePacket(id, list);
+		return new SubscribePacket(id, list, props);
 	}
 
 	private MqttPacket decodeSubAck(ByteBuffer in) throws MqttProtocolException {
 		int id = Wire.readShort(in, "the packet identifier");
+		MqttProperties props = v5() ? PropertyCodec.decode(in, PropertyScope.SUBACK) : MqttProperties.EMPTY;
 		List<Integer> codes = new ArrayList<>();
 		while (in.hasRemaining()) {
 			codes.add(in.get() & 0xff);
 		}
-		return new SubAckPacket(id, codes);
+		return new SubAckPacket(id, codes, props);
 	}
 
 	private MqttPacket decodeUnsubscribe(ByteBuffer in) throws MqttProtocolException {
 		int id = Wire.readShort(in, "the packet identifier");
+		MqttProperties props = v5() ? PropertyCodec.decode(in, PropertyScope.UNSUBSCRIBE) : MqttProperties.EMPTY;
 		List<String> filters = new ArrayList<>();
 		while (in.hasRemaining()) {
 			filters.add(Wire.readString(in, "a topic filter"));
 		}
-		return new UnsubscribePacket(id, filters);
+		return new UnsubscribePacket(id, filters, props);
+	}
+
+	/** PUBACK, PUBREC, PUBREL and PUBCOMP: the reason code and the properties may be left off (section 3.4.2.1) */
+	private MqttPacket decodeAck(MqttPacketType type, ByteBuffer in) throws MqttProtocolException {
+		int id = Wire.readShort(in, "the packet identifier");
+		int reason = 0;
+		MqttProperties props = MqttProperties.EMPTY;
+		if (v5() && in.hasRemaining()) {
+			reason = Wire.readByte(in, "the reason code");
+			if (!ReasonCode.isAllowed(reason, type)) {
+				throw new MqttProtocolException("The " + type + " reason code 0x" + Integer.toHexString(reason) + " is not allowed");
+			}
+			if (in.hasRemaining()) {
+				props = PropertyCodec.decode(in, PropertyScope.forType(type));
+			}
+		}
+		switch (type) {
+		case PUBACK:
+			return new PubAckPacket(id, reason, props);
+		case PUBREC:
+			return new PubRecPacket(id, reason, props);
+		case PUBREL:
+			return new PubRelPacket(id, reason, props);
+		default:
+			return new PubCompPacket(id, reason, props);
+		}
+	}
+
+	private MqttPacket decodeUnsubAck(ByteBuffer in) throws MqttProtocolException {
+		int id = Wire.readShort(in, "the packet identifier");
+		if (!v5()) {
+			return new UnsubAckPacket(id);
+		}
+		MqttProperties props = PropertyCodec.decode(in, PropertyScope.UNSUBACK);
+		List<Integer> codes = new ArrayList<>();
+		while (in.hasRemaining()) {
+			codes.add(in.get() & 0xff);
+		}
+		return new UnsubAckPacket(id, codes, props);
+	}
+
+	private MqttPacket decodeDisconnect(ByteBuffer in) throws MqttProtocolException {
+		if (!v5() || !in.hasRemaining()) {
+			return new DisconnectPacket();
+		}
+		int reason = Wire.readByte(in, "the reason code");
+		if (!ReasonCode.isAllowed(reason, MqttPacketType.DISCONNECT)) {
+			throw new MqttProtocolException("The DISCONNECT reason code 0x" + Integer.toHexString(reason) + " is not allowed");
+		}
+		MqttProperties props = in.hasRemaining() ? PropertyCodec.decode(in, PropertyScope.DISCONNECT) : MqttProperties.EMPTY;
+		return new DisconnectPacket(reason, props);
 	}
 }

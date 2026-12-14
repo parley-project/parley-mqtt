@@ -380,8 +380,16 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 	 * deleted while it is being queued; give it up with {@link #endPublish}.
 	 */
 	public StoredMessage putMessage(String topicName, int qos, boolean retain, byte[] payload) throws IOException {
+		return putMessage(topicName, qos, retain, payload, new byte[0]);
+	}
+
+	/**
+	 * As above, with the MQTT 5.0 properties that go with the message, as they were on the wire after the property length; the store
+	 * keeps them and does not read them
+	 */
+	public StoredMessage putMessage(String topicName, int qos, boolean retain, byte[] payload, byte[] properties) throws IOException {
 		MqttText.requireTopicName(topicName);
-		StoredMessage m = new StoredMessage(nextId.getAndIncrement(), topicName, qos, retain, System.currentTimeMillis(), payload);
+		StoredMessage m = new StoredMessage(nextId.getAndIncrement(), topicName, qos, retain, System.currentTimeMillis(), payload, properties);
 		write(messagesDir.getChild(StoreFormat.messageName(m.getId())), StoreFormat.message(m), false);
 		synchronized (counts) {
 			counts.put(m.getId(), 1);

@@ -41,6 +41,11 @@ class MqttTestClient implements AutoCloseable {
 
 	private static final MqttEncoder ENCODER = new MqttEncoder();
 	private static final MqttDecoder DECODER = new MqttDecoder();
+	private static final MqttEncoder ENCODER5 = new MqttEncoder(5);
+	private static final MqttDecoder DECODER5 = new MqttDecoder(5);
+
+	private MqttEncoder encoder = ENCODER;
+	private MqttDecoder decoder = DECODER;
 
 	private final Socket socket;
 	private final InputStream in;
@@ -54,7 +59,7 @@ class MqttTestClient implements AutoCloseable {
 	}
 
 	void send(MqttPacket p) throws IOException {
-		ByteBuffer b = ENCODER.encode(p);
+		ByteBuffer b = encoder.encode(p);
 		byte[] a = new byte[b.remaining()];
 		b.get(a);
 		sendRaw(a);
@@ -103,7 +108,7 @@ class MqttTestClient implements AutoCloseable {
 			}
 			off += r;
 		}
-		return DECODER.decode(ByteBuffer.wrap(all));
+		return decoder.decode(ByteBuffer.wrap(all));
 	}
 
 	/** @return the next packet, or null if none comes within the time */
@@ -136,7 +141,14 @@ class MqttTestClient implements AutoCloseable {
 		}
 	}
 
+	/** Sends and reads MQTT 5.0 (5) or 3.1.1 (4) from now on */
+	void useVersion(int version) {
+		encoder = version >= 5 ? ENCODER5 : ENCODER;
+		decoder = version >= 5 ? DECODER5 : DECODER;
+	}
+
 	ConnAckPacket connect(ConnectPacket c) throws IOException {
+		useVersion(c.getProtocolLevel());
 		send(c);
 		return (ConnAckPacket) read();
 	}

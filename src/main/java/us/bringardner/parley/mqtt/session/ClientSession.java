@@ -20,6 +20,8 @@ package us.bringardner.parley.mqtt.session;
 import java.io.IOException;
 import java.util.Map;
 
+import us.bringardner.parley.mqtt.packet.MqttProperties;
+
 /**
  * One connected client, as the broker sees it: its client ID, whether its session ends at
  * disconnect, the QoS 2 messages it published that wait for PUBREL, and the link to write to it.
@@ -39,6 +41,11 @@ public class ClientSession {
 
 		/** Closes the connection */
 		void close();
+
+		/** Closes the connection once what is queued has been written; the default closes it at once */
+		default void closeAfterFlush() {
+			close();
+		}
 	}
 
 	/** The message to publish if the connection ends without DISCONNECT */
@@ -47,12 +54,23 @@ public class ClientSession {
 		private final byte[] payload;
 		private final int qos;
 		private final boolean retain;
+		private final MqttProperties properties;
 
 		public Will(String topicName, byte[] payload, int qos, boolean retain) {
+			this(topicName, payload, qos, retain, MqttProperties.EMPTY);
+		}
+
+		/** @param properties the MQTT 5.0 properties of the will, empty for none */
+		public Will(String topicName, byte[] payload, int qos, boolean retain, MqttProperties properties) {
 			this.topicName = topicName;
 			this.payload = payload;
 			this.qos = qos;
 			this.retain = retain;
+			this.properties = properties == null ? MqttProperties.EMPTY : properties;
+		}
+
+		public MqttProperties getProperties() {
+			return properties;
 		}
 
 		public String getTopicName() {
@@ -73,7 +91,9 @@ public class ClientSession {
 	}
 
 	private final String clientId;
-	private final boolean cleanSession;
+	private final boolean cleanStart;
+	private final boolean ephemeral;
+	private final int protocolVersion;
 	private final Link link;
 	private final long maxPendingBytes;
 	private volatile SessionState state;
@@ -87,18 +107,51 @@ public class ClientSession {
 	 * wait to be written to it
 	 */
 	public ClientSession(String clientId, boolean cleanSession, Link link, long maxPendingBytes) {
+		this(clientId, cleanSession, cleanSession, 4, link, maxPendingBytes);
+	}
+
+	/**
+	 * @param cleanStart true to discard the client's earlier session when it connects
+	 * @param ephemeral true if the session ends when the connection does; for MQTT 3.1.1 both are the clean session flag, for
+	 * MQTT 5.0 the first is Clean Start and the second is a Session Expiry Interval of 0
+	 * @param protocolVersion 4 for MQTT 3.1.1, 5 for MQTT 5.0
+	 */
+	public ClientSession(String clientId, boolean cleanStart, boolean ephemeral, int protocolVersion, Link link, long maxPendingBytes) {
 		this.clientId = clientId;
-		this.cleanSession = cleanSession;
+		this.cleanStart = cleanStart;
+		this.ephemeral = ephemeral;
+		this.protocolVersion = protocolVersion;
 		this.link = link;
 		this.maxPendingBytes = maxPendingBytes;
+	}
+
+	/** @return 4 for MQTT 3.1.1, 5 for MQTT 5.0 */
+	public int getProtocolVersion() {
+		return protocolVersion;
+	}
+
+	/** @return true if the earlier session of the client is discarded when it connects */
+	public boolean isCleanStart() {
+		return cleanStart;
+	}
+
+	/** @return true if the session ends when the connection does */
+	public boolean isEphemeral() {
+		return ephemeral;
+	}
+
+	/** Closes the connection once what is queued has been written */
+	public void closeAfterFlush() {
+		link.closeAfterFlush();
 	}
 
 	public String getClientId() {
 		return clientId;
 	}
 
+	/** @return the same as {@link #isEphemeral()}; the name MQTT 3.1.1 gives it */
 	public boolean isCleanSession() {
-		return cleanSession;
+		return ephemeral;
 	}
 
 	/** @return the queue and QoS 2 state of the session; set by the broker when the client connects, null before */

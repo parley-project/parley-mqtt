@@ -20,6 +20,7 @@ package us.bringardner.parley.mqtt.store;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -34,7 +35,8 @@ import us.bringardner.parley.mqtt.packet.MqttText;
  * <li>Session log, name hash(clientId).session: magic MQSS, version, client ID, then records: a type
  * byte, a length (two bytes), the body, and a CRC-32 of the three (four bytes).</li>
  * <li>Message, name messageId.msg: magic MQMG, version, message ID, QoS, retain flag, time published,
- * topic name, payload length (four bytes), payload, CRC-32 of all before it.</li>
+ * topic name, [version 2 only: properties length (four bytes), the MQTT 5.0 properties as on the wire], payload length
+ * (four bytes), payload, CRC-32 of all before it. Version 2 is written only for a message that has properties.</li>
  * <li>Retained entry, name hash(topic).ret: magic MQRT, version, topic name, message ID, CRC-32.</li>
  * </ul>
  *
@@ -43,6 +45,8 @@ import us.bringardner.parley.mqtt.packet.MqttText;
 class StoreFormat {
 
 	static final int VERSION = 1;
+	/** A message file with a block of MQTT 5.0 properties after the topic name */
+	static final int MESSAGE_VERSION_PROPERTIES = 2;
 	static final byte[] MAGIC_SESSION = { 'M', 'Q', 'S', 'S' };
 	static final byte[] MAGIC_MESSAGE = { 'M', 'Q', 'M', 'G' };
 	static final byte[] MAGIC_RETAINED = { 'M', 'Q', 'R', 'T' };
@@ -162,13 +166,18 @@ class StoreFormat {
 
 	static byte[] message(StoredMessage m) {
 		ByteArrayOutputStream out = new ByteArrayOutputStream(m.getPayload().length + 64);
+		boolean props = m.getProperties().length > 0;
 		out.write(MAGIC_MESSAGE, 0, 4);
-		out.write(VERSION);
+		out.write(props ? MESSAGE_VERSION_PROPERTIES : VERSION);
 		putLong(out, m.getId());
 		out.write(m.getQos());
 		out.write(m.isRetain() ? 1 : 0);
 		putLong(out, m.getPublishedAt());
 		putString(out, m.getTopicName());
+		if (props) {
+			putInt(out, m.getProperties().length);
+			out.write(m.getProperties(), 0, m.getProperties().length);
+		}
 		putInt(out, m.getPayload().length);
 		out.write(m.getPayload(), 0, m.getPayload().length);
 		return withCrc(out);
@@ -201,7 +210,7 @@ class StoreFormat {
 	}
 
 	/** Checks the magic number and the version; leaves the position after them */
-	static void checkHeader(ByteBuffer in, byte[] magic, String fileName) throws IOException {
+	static int checkHeader(ByteBuffer in, byte[] magic, String fileName) throws IOException {
 		need(in, 5);
 		for (byte m : magic) {
 			if (in.get() != m) {
@@ -209,10 +218,12 @@ class StoreFormat {
 			}
 		}
 		int version = in.get() & 0xff;
-		if (version > VERSION) {
-			throw new StoreVersionException(fileName + " has the format version " + version + ", and this broker knows up to " + VERSION
+		int known = Arrays.equals(magic, MAGIC_MESSAGE) ? MESSAGE_VERSION_PROPERTIES : VERSION;
+		if (version > known) {
+			throw new StoreVersionException(fileName + " has the format version " + version + ", and this broker knows up to " + known
 					+ ": start a newer broker, or move the file away");
 		}
+		return version;
 	}
 
 	/** Checks the CRC-32 in the last four bytes of the whole buffer */
@@ -229,7 +240,7 @@ class StoreFormat {
 
 	static StoredMessage readMessage(byte[] all, String fileName) throws IOException {
 		ByteBuffer in = ByteBuffer.wrap(all);
-		checkHeader(in, MAGIC_MESSAGE, fileName);
+		int version = checkHeader(in, MAGIC_MESSAGE, fileName);
 		checkCrc(all);
 		in.limit(all.length - 4);
 		need(in, 18);
@@ -238,6 +249,16 @@ class StoreFormat {
 		boolean retain = in.get() != 0;
 		long time = in.getLong();
 		String topic = getString(in);
+		byte[] properties = new byte[0];
+		if (version >= MESSAGE_VERSION_PROPERTIES) {
+			need(in, 4);
+			int plen = in.getInt();
+			if (plen < 0 || plen > in.remaining()) {
+				throw new DamagedException("its properties length does not fit");
+			}
+			properties = new byte[plen];
+			in.get(properties);
+		}
 		need(in, 4);
 		int len = in.getInt();
 		if (len < 0 || len != in.remaining()) {
@@ -245,7 +266,7 @@ class StoreFormat {
 		}
 		byte[] payload = new byte[len];
 		in.get(payload);
-		return new StoredMessage(id, topic, qos, retain, time, payload);
+		return new StoredMessage(id, topic, qos, retain, time, payload, properties);
 	}
 
 	/** @return the topic, and the message ID in the first element of ids */

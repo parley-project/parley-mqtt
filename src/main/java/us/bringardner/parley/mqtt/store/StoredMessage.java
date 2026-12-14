@@ -31,8 +31,18 @@ public class StoredMessage {
 	private final boolean retain;
 	private final long publishedAt;
 	private final byte[] payload;
+	private final byte[] properties;
 
 	public StoredMessage(long id, String topicName, int qos, boolean retain, long publishedAt, byte[] payload) {
+		this(id, topicName, qos, retain, publishedAt, payload, new byte[0]);
+	}
+
+	/**
+	 * @param properties the MQTT 5.0 properties the publisher sent that go with the message, as they were on the wire after the
+	 * property length; empty if there are none. The store keeps them and does not read them.
+	 */
+	public StoredMessage(long id, String topicName, int qos, boolean retain, long publishedAt, byte[] payload, byte[] properties) {
+		this.properties = properties == null ? new byte[0] : properties;
 		this.id = id;
 		this.topicName = topicName;
 		this.qos = qos;
@@ -65,6 +75,11 @@ public class StoredMessage {
 
 	public byte[] getPayload() {
 		return payload;
+	}
+
+	/** @return the 5.0 properties as stored, not copied; empty if there are none */
+	public byte[] getProperties() {
+		return properties;
 	}
 
 	@Override

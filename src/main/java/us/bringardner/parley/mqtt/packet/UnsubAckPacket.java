@@ -25,11 +25,32 @@ package us.bringardner.parley.mqtt.packet;
 public class UnsubAckPacket extends MqttPacket {
 
 	private final int packetId;
+	private final java.util.List<Integer> reasonCodes;
 
 	/** @throws IllegalArgumentException if packetId is not 1 to 65535 */
 	public UnsubAckPacket(int packetId) {
-		super(MqttPacketType.UNSUBACK);
+		this(packetId, java.util.List.of(), MqttProperties.EMPTY);
+	}
+
+	/**
+	 * MQTT 5.0: one reason code for each filter of the UNSUBSCRIBE, in order
+	 *
+	 * @throws IllegalArgumentException if a code is not one an UNSUBACK may have
+	 */
+	public UnsubAckPacket(int packetId, java.util.List<Integer> reasonCodes, MqttProperties properties) {
+		super(MqttPacketType.UNSUBACK, 0, properties);
 		this.packetId = requirePacketId(packetId);
+		for (Integer c : reasonCodes) {
+			if (c == null || !ReasonCode.isAllowed(c, MqttPacketType.UNSUBACK)) {
+				throw new IllegalArgumentException("Reason code " + c + " is not allowed in an UNSUBACK");
+			}
+		}
+		this.reasonCodes = java.util.Collections.unmodifiableList(new java.util.ArrayList<>(reasonCodes));
+	}
+
+	/** @return the reason codes of MQTT 5.0, one per filter; empty for MQTT 3.1.1 */
+	public java.util.List<Integer> getReasonCodes() {
+		return reasonCodes;
 	}
 
 	@Override

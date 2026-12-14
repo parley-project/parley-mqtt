@@ -76,18 +76,24 @@ public class TopicTree {
 		}
 	}
 
-	/** Removes one subscription; nothing happens if the client has none for the filter */
-	public void unsubscribe(String clientId, String topicFilter) {
+	/**
+	 * Removes one subscription; nothing happens if the client has none for the filter
+	 *
+	 * @return true if the client had a subscription for the filter
+	 */
+	public boolean unsubscribe(String clientId, String topicFilter) {
 		lock.writeLock().lock();
 		try {
 			remove(root, levels(topicFilter), 0, clientId);
 			Set<String> filters = filtersByClient.get(clientId);
+			boolean had = false;
 			if (filters != null) {
-				filters.remove(topicFilter);
+				had = filters.remove(topicFilter);
 				if (filters.isEmpty()) {
 					filtersByClient.remove(clientId);
 				}
 			}
+			return had;
 		} finally {
 			lock.writeLock().unlock();
 		}

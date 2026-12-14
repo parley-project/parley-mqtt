@@ -25,11 +25,12 @@ import us.bringardner.parley.mqtt.packet.ConnAckPacket;
 import us.bringardner.parley.mqtt.packet.ConnectPacket;
 import us.bringardner.parley.mqtt.packet.MqttPacket;
 import us.bringardner.parley.mqtt.packet.MqttPacketType;
-import us.bringardner.parley.mqtt.packet.MqttText;
+import us.bringardner.parley.mqtt.packet.PropertyScope;
 import us.bringardner.parley.mqtt.packet.PublishPacket;
 import us.bringardner.parley.mqtt.packet.SubAckPacket;
 import us.bringardner.parley.mqtt.packet.SubscribePacket;
 import us.bringardner.parley.mqtt.packet.Subscription;
+import us.bringardner.parley.mqtt.packet.UnsubAckPacket;
 import us.bringardner.parley.mqtt.packet.UnsubscribePacket;
 
 /**
@@ -39,6 +40,32 @@ import us.bringardner.parley.mqtt.packet.UnsubscribePacket;
  * @author Tony Bringardner
  */
 public class MqttEncoder {
+
+	private final int version;
+
+	/** An encoder for MQTT 3.1.1; a CONNECT is written in the version it carries whatever the version of the encoder */
+	public MqttEncoder() {
+		this(MqttDecoder.VERSION_3_1_1);
+	}
+
+	/**
+	 * @param version 4 for MQTT 3.1.1 or 5 for MQTT 5.0
+	 * @throws IllegalArgumentException for another version
+	 */
+	public MqttEncoder(int version) {
+		if (version != MqttDecoder.VERSION_3_1_1 && version != MqttDecoder.VERSION_5) {
+			throw new IllegalArgumentException("The protocol version is 4 or 5: " + version);
+		}
+		this.version = version;
+	}
+
+	public int getVersion() {
+		return version;
+	}
+
+	private boolean v5() {
+		return version == MqttDecoder.VERSION_5;
+	}
 
 	/**
 	 * @return the whole packet, fixed header included, ready to write (flipped)
@@ -55,7 +82,12 @@ public class MqttEncoder {
 		case CONNACK: {
 			ConnAckPacket p = (ConnAckPacket) packet;
 			body.write(p.isSessionPresent() ? 1 : 0);
-			body.write(p.getReturnCode().getCode());
+			if (v5()) {
+				body.write(p.getReasonCode());
+				PropertyCodec.encode(body, p.getProperties(), PropertyScope.CONNACK);
+			} else {
+				body.write(p.getReturnCode().getCode());
+			}
 			break;
 		}
 		case PUBLISH: {
@@ -65,6 +97,9 @@ public class MqttEncoder {
 			if (p.getQos() > 0) {
 				writeShort(body, p.getPacketId());
 			}
+			if (v5()) {
+				PropertyCodec.encode(body, p.getProperties(), PropertyScope.PUBLISH);
+			}
 			byte[] payload = p.getPayloadBytes();
 			body.write(payload, 0, payload.length);
 			break;
@@ -73,21 +108,47 @@ public class MqttEncoder {
 		case PUBREC:
 		case PUBREL:
 		case PUBCOMP:
-		case UNSUBACK:
 			writeShort(body, packet.getPacketId());
+			if (v5() && (packet.getReasonCode() != 0 || !packet.getProperties().isEmpty())) {
+				body.write(packet.getReasonCode());
+				if (!packet.getProperties().isEmpty()) {
+					PropertyCodec.encode(body, packet.getProperties(), PropertyScope.forType(type));
+				}
+			}
 			break;
+		case UNSUBACK: {
+			UnsubAckPacket p = (UnsubAckPacket) packet;
+			writeShort(body, p.getPacketId());
+			if (v5()) {
+				PropertyCodec.encode(body, p.getProperties(), PropertyScope.UNSUBACK);
+				for (int code : p.getReasonCodes()) {
+					body.write(code);
+				}
+			}
+			break;
+		}
 		case SUBSCRIBE: {
 			SubscribePacket p = (SubscribePacket) packet;
 			writeShort(body, p.getPacketId());
+			if (v5()) {
+				PropertyCodec.encode(body, p.getProperties(), PropertyScope.SUBSCRIBE);
+			}
 			for (Subscription s : p.getSubscriptions()) {
 				writeString(body, s.getTopicFilter());
-				body.write(s.getQos());
+				if (v5()) {
+					body.write(s.getQos() | (s.isNoLocal() ? 4 : 0) | (s.isRetainAsPublished() ? 8 : 0) | (s.getRetainHandling() << 4));
+				} else {
+					body.write(s.getQos());
+				}
 			}
 			break;
 		}
 		case SUBACK: {
 			SubAckPacket p = (SubAckPacket) packet;
 			writeShort(body, p.getPacketId());
+			if (v5()) {
+				PropertyCodec.encode(body, p.getProperties(), PropertyScope.SUBACK);
+			}
 			for (int code : p.getReturnCodes()) {
 				body.write(code);
 			}
@@ -96,14 +157,24 @@ public class MqttEncoder {
 		case UNSUBSCRIBE: {
 			UnsubscribePacket p = (UnsubscribePacket) packet;
 			writeShort(body, p.getPacketId());
+			if (v5()) {
+				PropertyCodec.encode(body, p.getProperties(), PropertyScope.UNSUBSCRIBE);
+			}
 			for (String f : p.getTopicFilters()) {
 				writeString(body, f);
 			}
 			break;
 		}
+		case DISCONNECT:
+			if (v5() && (packet.getReasonCode() != 0 || !packet.getProperties().isEmpty())) {
+				body.write(packet.getReasonCode());
+				if (!packet.getProperties().isEmpty()) {
+					PropertyCodec.encode(body, packet.getProperties(), PropertyScope.DISCONNECT);
+				}
+			}
+			break;
 		case PINGREQ:
 		case PINGRESP:
-		case DISCONNECT:
 			break;
 		default:
 			throw new IllegalArgumentException("Unknown packet type " + type);
@@ -135,8 +206,15 @@ public class MqttEncoder {
 		}
 		out.write(cf);
 		writeShort(out, p.getKeepAliveSeconds());
+		boolean five = p.getProtocolLevel() == MqttDecoder.VERSION_5;
+		if (five) {
+			PropertyCodec.encode(out, p.getProperties(), PropertyScope.CONNECT);
+		}
 		writeString(out, p.getClientId());
 		if (p.hasWill()) {
+			if (five) {
+				PropertyCodec.encode(out, p.getWillProperties(), PropertyScope.WILL);
+			}
 			writeString(out, p.getWillTopic());
 			writeBinary(out, p.getWillMessage());
 		}
@@ -149,16 +227,14 @@ public class MqttEncoder {
 	}
 
 	private static void writeShort(ByteArrayOutputStream out, int v) {
-		out.write(v >> 8);
-		out.write(v);
+		Wire.writeShort(out, v);
 	}
 
 	private static void writeString(ByteArrayOutputStream out, String s) {
-		writeBinary(out, MqttText.toBytes(s));
+		Wire.writeString(out, s);
 	}
 
 	private static void writeBinary(ByteArrayOutputStream out, byte[] b) {
-		writeShort(out, b.length);
-		out.write(b, 0, b.length);
+		Wire.writeBinary(out, b);
 	}
 }

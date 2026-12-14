@@ -27,9 +27,34 @@ package us.bringardner.parley.mqtt.packet;
 public abstract class MqttPacket {
 
 	private final MqttPacketType type;
+	private final int reasonCode;
+	private final MqttProperties properties;
 
 	protected MqttPacket(MqttPacketType type) {
+		this(type, 0, MqttProperties.EMPTY);
+	}
+
+	/**
+	 * @param reasonCode the MQTT 5.0 reason code, 0 (success) for a packet without one
+	 * @param properties the MQTT 5.0 properties, empty for a packet without any
+	 */
+	protected MqttPacket(MqttPacketType type, int reasonCode, MqttProperties properties) {
+		if (reasonCode < 0 || reasonCode > 255) {
+			throw new IllegalArgumentException("Reason code " + reasonCode + " is not 0 to 255");
+		}
 		this.type = type;
+		this.reasonCode = reasonCode;
+		this.properties = properties == null ? MqttProperties.EMPTY : properties;
+	}
+
+	/** @return the MQTT 5.0 reason code of the packet; 0, success, for packets that have none and for MQTT 3.1.1 */
+	public int getReasonCode() {
+		return reasonCode;
+	}
+
+	/** @return the MQTT 5.0 properties, empty if there are none; always empty for MQTT 3.1.1 */
+	public MqttProperties getProperties() {
+		return properties;
 	}
 
 	public MqttPacketType getType() {

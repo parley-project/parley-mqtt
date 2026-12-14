@@ -29,6 +29,8 @@ public class ConnectPacket extends MqttPacket {
 	public static final String PROTOCOL_NAME = "MQTT";
 	/** The protocol level of MQTT 3.1.1 */
 	public static final int PROTOCOL_LEVEL_3_1_1 = 4;
+	/** The protocol level of MQTT 5.0 */
+	public static final int PROTOCOL_LEVEL_5 = 5;
 
 	private final int protocolLevel;
 	private final boolean cleanSession;
@@ -40,9 +42,11 @@ public class ConnectPacket extends MqttPacket {
 	private final boolean willRetain;
 	private final String userName;
 	private final byte[] password;
+	private final MqttProperties willProperties;
 
 	protected ConnectPacket(Builder b) {
-		super(MqttPacketType.CONNECT);
+		super(MqttPacketType.CONNECT, 0, b.properties);
+		this.willProperties = b.willProperties == null ? MqttProperties.EMPTY : b.willProperties;
 		if (b.protocolLevel < 0 || b.protocolLevel > 255) {
 			throw new IllegalArgumentException("Protocol level " + b.protocolLevel + " is not 0 to 255");
 		}
@@ -88,6 +92,16 @@ public class ConnectPacket extends MqttPacket {
 
 	public boolean isCleanSession() {
 		return cleanSession;
+	}
+
+	/** The same flag, under its MQTT 5.0 name */
+	public boolean isCleanStart() {
+		return cleanSession;
+	}
+
+	/** @return the MQTT 5.0 properties of the will, empty if there are none */
+	public MqttProperties getWillProperties() {
+		return willProperties;
 	}
 
 	/** @return seconds, 0 for no keep alive */
@@ -150,6 +164,20 @@ public class ConnectPacket extends MqttPacket {
 		private boolean willRetain;
 		private String userName;
 		private byte[] password;
+		private MqttProperties properties;
+		private MqttProperties willProperties;
+
+		/** MQTT 5.0: the properties of CONNECT */
+		public Builder properties(MqttProperties v) {
+			properties = v;
+			return this;
+		}
+
+		/** MQTT 5.0: the properties of the will */
+		public Builder willProperties(MqttProperties v) {
+			willProperties = v;
+			return this;
+		}
 
 		public Builder protocolLevel(int v) {
 			protocolLevel = v;

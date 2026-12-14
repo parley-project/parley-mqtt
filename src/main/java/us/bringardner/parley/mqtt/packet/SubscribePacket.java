@@ -33,7 +33,12 @@ public class SubscribePacket extends MqttPacket {
 
 	/** @throws IllegalArgumentException if packetId is not 1 to 65535 or there is no subscription (MQTT-3.8.3-3) */
 	public SubscribePacket(int packetId, List<Subscription> subscriptions) {
-		super(MqttPacketType.SUBSCRIBE);
+		this(packetId, subscriptions, MqttProperties.EMPTY);
+	}
+
+	/** MQTT 5.0: with properties */
+	public SubscribePacket(int packetId, List<Subscription> subscriptions, MqttProperties properties) {
+		super(MqttPacketType.SUBSCRIBE, 0, properties);
 		this.packetId = requirePacketId(packetId);
 		if (subscriptions == null || subscriptions.isEmpty()) {
 			throw new IllegalArgumentException("A SUBSCRIBE needs at least one topic filter (MQTT-3.8.3-3)");

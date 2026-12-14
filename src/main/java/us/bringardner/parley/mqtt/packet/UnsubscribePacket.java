@@ -33,7 +33,12 @@ public class UnsubscribePacket extends MqttPacket {
 
 	/** @throws IllegalArgumentException if packetId is not 1 to 65535, there is no filter (MQTT-3.10.3-2) or one is not valid */
 	public UnsubscribePacket(int packetId, List<String> topicFilters) {
-		super(MqttPacketType.UNSUBSCRIBE);
+		this(packetId, topicFilters, MqttProperties.EMPTY);
+	}
+
+	/** MQTT 5.0: with properties */
+	public UnsubscribePacket(int packetId, List<String> topicFilters, MqttProperties properties) {
+		super(MqttPacketType.UNSUBSCRIBE, 0, properties);
 		this.packetId = requirePacketId(packetId);
 		if (topicFilters == null || topicFilters.isEmpty()) {
 			throw new IllegalArgumentException("An UNSUBSCRIBE needs at least one topic filter (MQTT-3.10.3-2)");

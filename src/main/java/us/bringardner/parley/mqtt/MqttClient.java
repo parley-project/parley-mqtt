@@ -51,6 +51,9 @@ import us.bringardner.parley.mqtt.packet.ConnectPacket;
 import us.bringardner.parley.mqtt.packet.ConnectReturnCode;
 import us.bringardner.parley.mqtt.packet.DisconnectPacket;
 import us.bringardner.parley.mqtt.packet.MqttPacket;
+import us.bringardner.parley.mqtt.packet.MqttProperties;
+import us.bringardner.parley.mqtt.packet.PropertyId;
+import us.bringardner.parley.mqtt.packet.ReasonCode;
 import us.bringardner.parley.mqtt.packet.PingReqPacket;
 import us.bringardner.parley.mqtt.packet.PubAckPacket;
 import us.bringardner.parley.mqtt.packet.PubCompPacket;
@@ -107,6 +110,9 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 	public static final String PROPERTY_CLEAN_SESSION = "cleanSession";
 	public static final boolean DEFAULT_CLEAN_SESSION = true;
 	/** Setting: how long the connection may be silent before the client sends PINGREQ; 0 turns keep alive off */
+	/** Setting: the MQTT protocol level to ask for, 4 for MQTT 3.1.1 or 5 for MQTT 5.0; there is no fallback if the broker refuses it */
+	public static final String PROPERTY_PROTOCOL_VERSION = "protocolVersion";
+	public static final int DEFAULT_PROTOCOL_VERSION = 4;
 	public static final String PROPERTY_KEEP_ALIVE = "keepAlive";
 	public static final long DEFAULT_KEEP_ALIVE = 60000;
 	public static final String PROPERTY_USER_NAME = "userName";
@@ -145,6 +151,10 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 	private Integer port;
 	private String clientId;
 	private Boolean cleanSession;
+	private Integer protocolVersion;
+	private volatile MqttProperties connectProperties = MqttProperties.EMPTY;
+	private volatile MqttProperties serverProperties = MqttProperties.EMPTY;
+	private volatile String assignedClientId;
 	private Long keepAlive;
 	private String userName;
 	private String password;
@@ -201,11 +211,35 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 	 * connect. Null removes it.
 	 */
 	public synchronized void setWill(String topicName, byte[] payload, int qos, boolean retain) {
+		setWill(topicName, payload, qos, retain, MqttProperties.EMPTY);
+	}
+
+	/** As above, with the MQTT 5.0 properties of the will (will delay, content type and so on); used only with protocol version 5 */
+	public synchronized void setWill(String topicName, byte[] payload, int qos, boolean retain, MqttProperties properties) {
 		if (topicName == null) {
 			willSource = null;
 		} else {
-			willSource = ConnectPacket.builder().will(topicName, payload, qos, retain);
+			willSource = ConnectPacket.builder().will(topicName, payload, qos, retain).willProperties(properties);
 		}
+	}
+
+	/**
+	 * Sets the properties sent in CONNECT with protocol version 5 (Session Expiry Interval, Receive Maximum, user properties and so
+	 * on); takes effect at the next connect. With a session that is kept (cleanSession false) and no Session Expiry Interval here, the
+	 * client asks for the longest one the specification has, 4294967295 seconds, so the session is kept the way a 3.1.1 one is.
+	 */
+	public void setConnectProperties(MqttProperties properties) {
+		connectProperties = properties == null ? MqttProperties.EMPTY : properties;
+	}
+
+	/** @return the properties of the last CONNACK (maximum QoS, server keep alive and so on); empty before one arrives or for 3.1.1 */
+	public MqttProperties getServerProperties() {
+		return serverProperties;
+	}
+
+	/** @return the client ID the broker made for a client that sent none, for protocol version 5; null if it made none */
+	public String getAssignedClientId() {
+		return assignedClientId;
 	}
 
 	// ------------------------------------------------------------------ calls
@@ -271,6 +305,15 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 	 * @throws IllegalArgumentException for a QoS or a topic name that is not valid
 	 */
 	public CompletableFuture<Void> publish(String topicName, byte[] payload, int qos, boolean retain) {
+		return publish(topicName, payload, qos, retain, MqttProperties.EMPTY);
+	}
+
+	/**
+	 * Publishes a message with MQTT 5.0 properties (content type, response topic, correlation data, user properties and so on); they
+	 * are dropped on a 3.1.1 connection.
+	 */
+	public CompletableFuture<Void> publish(String topicName, byte[] payload, int qos, boolean retain, MqttProperties properties) {
+		MqttProperties props = properties == null ? MqttProperties.EMPTY : properties;
 		if (qos < 0 || qos > 2) {
 			throw new IllegalArgumentException("QoS is 0, 1 or 2: " + qos);
 		}
@@ -285,7 +328,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		}
 		if (qos == 0) {
 			try {
-				c.send(new PublishPacket(false, 0, retain, topicName, 0, data));
+				c.send(new PublishPacket(false, 0, retain, topicName, 0, data, props));
 				return CompletableFuture.completedFuture(null);
 			} catch (IOException e) {
 				return failed(e);
@@ -297,8 +340,9 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		} catch (IllegalStateException e) {
 			return failed(e);
 		}
+		m.setProperties(props);
 		try {
-			c.send(new PublishPacket(false, qos, retain, topicName, m.getPacketId(), data));
+			c.send(new PublishPacket(false, qos, retain, topicName, m.getPacketId(), data, props));
 		} catch (IOException e) {
 			// kept: it is sent again after a reconnect, and its future fails if the connection is not kept
 			c.closeQuietly();
@@ -308,6 +352,10 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 
 	public CompletableFuture<Void> publish(String topicName, String text, int qos, boolean retain) {
 		return publish(topicName, text.getBytes(StandardCharsets.UTF_8), qos, retain);
+	}
+
+	public void publishAndWait(String topicName, byte[] payload, int qos, boolean retain, MqttProperties properties) throws IOException {
+		await(publish(topicName, payload, qos, retain, properties));
 	}
 
 	/**
@@ -533,7 +581,8 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		final CompletableFuture<Void> closedFuture = new CompletableFuture<>();
 		final Map<Integer, Pending<List<Integer>>> subs = new ConcurrentHashMap<>();
 		final Map<Integer, Pending<Void>> unsubs = new ConcurrentHashMap<>();
-		final MqttDecoder decoder = new MqttDecoder();
+		final int level = getProtocolVersion();
+		final MqttDecoder decoder = new MqttDecoder(level);
 		volatile INioConnection con;
 		volatile boolean accepted;
 		volatile boolean refused;
@@ -544,6 +593,8 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		volatile Throwable lastError;
 		ScheduledFuture<?> pinger;
 		boolean cleanSession;
+		// true if the session ends with the connection: 3.1.1 clean session, or no Session Expiry Interval (or 0) in 5.0
+		boolean ephemeral;
 
 		Connection(boolean automatic) {
 			this.automatic = automatic;
@@ -554,7 +605,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 			if (c == null || !c.isOpen()) {
 				throw new IOException("The connection is closed");
 			}
-			c.write(MqttBroker.bytes(p));
+			c.write(MqttBroker.bytes(p, level));
 			lastSent = System.currentTimeMillis();
 		}
 
@@ -606,9 +657,24 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		@Override
 		public void onConnect(INioConnection connection) throws Exception {
 			con = connection;
-			ConnectPacket.Builder b = ConnectPacket.builder().clientId(getClientId()).cleanSession(isCleanSession())
+			String id = getClientId();
+			if (level >= 5 && (id == null || id.isEmpty()) && !isCleanSession() && assignedClientId != null) {
+				// a kept session made for a client with no ID is found again by the ID the broker gave it
+				id = assignedClientId;
+			}
+			ConnectPacket.Builder b = ConnectPacket.builder().protocolLevel(level).clientId(id).cleanSession(isCleanSession())
 					.keepAliveSeconds(keepAliveSeconds());
 			cleanSession = isCleanSession();
+			ephemeral = cleanSession;
+			if (level >= 5) {
+				MqttProperties props = connectProperties;
+				if (!props.has(PropertyId.SESSION_EXPIRY_INTERVAL) && !cleanSession) {
+					props = props.toBuilder().sessionExpiryInterval(0xffffffffL).build();
+				}
+				Long expiry = props.getSessionExpiryInterval();
+				ephemeral = expiry == null || expiry == 0;
+				b.properties(props);
+			}
 			String user = getUserName();
 			if (user != null && !user.isEmpty()) {
 				b.userName(user);
@@ -623,6 +689,9 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 			}
 			if (will != null) {
 				b.will(will.getWillTopic(), will.getWillMessage(), will.getWillQos(), will.isWillRetain());
+				if (level >= 5) {
+					b.willProperties(will.getWillProperties());
+				}
 			}
 			send(b.build());
 		}
@@ -644,13 +713,19 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 				OutboundMessage m = state.get(((PubAckPacket) p).getPacketId());
 				if (m != null && m.getQos() == 1) {
 					state.complete(m.getPacketId());
-					m.getCompletion().complete(null);
+					completeOutbound(m, p);
 				}
 				break;
 			}
 			case PUBREC: {
 				int id = ((PubRecPacket) p).getPacketId();
 				OutboundMessage m = state.get(id);
+				if (m != null && p.getReasonCode() >= 0x80) {
+					// MQTT 5.0: the broker refused the message, so the exchange ends here
+					state.complete(id);
+					completeOutbound(m, p);
+					break;
+				}
 				if (m != null) {
 					m.setPubrelSent(true);
 				}
@@ -661,7 +736,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 				OutboundMessage m = state.get(((PubCompPacket) p).getPacketId());
 				if (m != null && m.isPubrelSent()) {
 					state.complete(m.getPacketId());
-					m.getCompletion().complete(null);
+					completeOutbound(m, p);
 				}
 				break;
 			}
@@ -678,7 +753,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 				if (pending != null) {
 					List<Integer> codes = a.getReturnCodes();
 					for (int i = 0; i < pending.subscriptions.size() && i < codes.size(); i++) {
-						if (codes.get(i) != SubAckPacket.FAILURE) {
+						if (codes.get(i) < 0x80) {
 							subscriptions.put(pending.subscriptions.get(i).getTopicFilter(), pending.subscriptions.get(i).getQos());
 						}
 					}
@@ -699,6 +774,14 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 			case PINGRESP:
 				pingSent = 0;
 				break;
+			case DISCONNECT: {
+				// MQTT 5.0: the broker says why it is ending the connection
+				String text = p.getProperties().getReasonString();
+				MqttException why = new MqttException("The broker disconnected the client", p.getReasonCode(), text);
+				lost(why);
+				connection.close();
+				break;
+			}
 			default:
 				logWarn("The broker sent a " + p.getType() + ", which a broker never sends to a client: closing");
 				connection.close();
@@ -706,12 +789,30 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 			}
 		}
 
+		/** Completes the future of a message the broker answered, with an exception if the reason code is a failure */
+		private void completeOutbound(OutboundMessage m, MqttPacket answer) {
+			if (answer.getReasonCode() >= 0x80) {
+				m.getCompletion().completeExceptionally(
+						new MqttException("The broker refused the message on " + m.getTopicName(), answer.getReasonCode(), answer.getProperties().getReasonString()));
+			} else {
+				m.getCompletion().complete(null);
+			}
+		}
+
 		private void connected(ConnAckPacket a) throws IOException {
-			if (a.getReturnCode() != ConnectReturnCode.ACCEPTED) {
+			boolean failed = level >= 5 ? a.getReasonCode() != 0 : a.getReturnCode() != ConnectReturnCode.ACCEPTED;
+			if (failed) {
 				refused = true;
-				connAck.completeExceptionally(new IOException("The broker refused the connection: " + a.getReturnCode()));
+				IOException why = level >= 5
+						? new MqttException("The broker refused the connection", a.getReasonCode(), a.getProperties().getReasonString())
+						: new IOException("The broker refused the connection: " + a.getReturnCode());
+				connAck.completeExceptionally(why);
 				con.close();
 				return;
+			}
+			serverProperties = a.getProperties();
+			if (a.getProperties().getAssignedClientIdentifier() != null) {
+				assignedClientId = a.getProperties().getAssignedClientIdentifier();
 			}
 			boolean present = a.isSessionPresent();
 			if (cleanSession) {
@@ -733,7 +834,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 				if (m.isPubrelSent()) {
 					send(new PubRelPacket(m.getPacketId()));
 				} else {
-					send(new PublishPacket(true, m.getQos(), m.isRetain(), m.getTopicName(), m.getPacketId(), m.getPayload()));
+					send(new PublishPacket(true, m.getQos(), m.isRetain(), m.getTopicName(), m.getPacketId(), m.getPayload(), m.getProperties()));
 				}
 			}
 			startPinger();
@@ -753,7 +854,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 				if (l != null) {
 					IN_LISTENER.set(Boolean.TRUE);
 					try {
-						l.messageArrived(p.getTopicName(), p.getPayloadBytes(), p.getQos(), p.isRetain());
+						l.messageArrived(p.getTopicName(), p.getPayloadBytes(), p.getQos(), p.isRetain(), p.getProperties());
 					} catch (RuntimeException e) {
 						logWarn("The message listener failed on " + p.getTopicName() + "; the message is acknowledged anyway", e);
 					} finally {
@@ -842,7 +943,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 				for (OutboundMessage m : state.unacknowledged()) {
 					m.getCompletion().completeExceptionally(ioe);
 				}
-				if (cleanSession) {
+				if (ephemeral) {
 					state.clear();
 				}
 			}
@@ -909,6 +1010,20 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 
 	public void setCleanSession(boolean v) {
 		cleanSession = v;
+	}
+
+	/** @return 4 for MQTT 3.1.1, 5 for MQTT 5.0 */
+	public int getProtocolVersion() {
+		Integer v = protocolVersion;
+		return v != null ? v : getIntProperty(propertyName(PROPERTY_PROTOCOL_VERSION), DEFAULT_PROTOCOL_VERSION);
+	}
+
+	/** @throws IllegalArgumentException if v is not 4 or 5 */
+	public void setProtocolVersion(int v) {
+		if (v != 4 && v != 5) {
+			throw new IllegalArgumentException("The protocol version is 4 (MQTT 3.1.1) or 5 (MQTT 5.0): " + v);
+		}
+		protocolVersion = v;
 	}
 
 	public long getKeepAlive() {
@@ -1006,6 +1121,14 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 				.description("True: the broker forgets the client's subscriptions and queued messages when the connection ends. False: it keeps them for the next connection.")
 				.defaultValue(String.valueOf(DEFAULT_CLEAN_SESSION))
 				.setter(v -> setCleanSession(Boolean.parseBoolean(v.trim()))).getter(() -> String.valueOf(isCleanSession())).build());
+		ret.add(SettingDescriptor.builder(PROPERTY_PROTOCOL_VERSION, SettingType.CHOICE)
+				.label("MQTT version")
+				.description("The protocol level to ask for: 4 is MQTT 3.1.1, 5 is MQTT 5.0. If the broker does not accept it the connection fails.")
+				.defaultValue(String.valueOf(DEFAULT_PROTOCOL_VERSION))
+				.allowed("4", "5")
+				.setter(value -> setProtocolVersion(Integer.parseInt(value.trim())))
+				.getter(() -> String.valueOf(getProtocolVersion()))
+				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_KEEP_ALIVE, SettingType.TIME_SPAN)
 				.label("Keep alive")
 				.description("How long the connection may be silent before the client sends PINGREQ. The broker closes a connection that is silent for one and a half times this. 0 turns it off.")

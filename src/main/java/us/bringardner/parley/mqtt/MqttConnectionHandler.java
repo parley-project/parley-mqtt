@@ -28,6 +28,10 @@ import java.util.UUID;
 import us.bringardner.parley.iam.AuthenticationResult;
 import us.bringardner.parley.iam.credential.PasswordCredential;
 import us.bringardner.parley.mqtt.codec.MqttDecoder;
+import us.bringardner.parley.mqtt.codec.MqttProtocolException;
+import us.bringardner.parley.mqtt.packet.MqttProperties;
+import us.bringardner.parley.mqtt.packet.PropertyId;
+import us.bringardner.parley.mqtt.packet.ReasonCode;
 import us.bringardner.parley.mqtt.packet.ConnAckPacket;
 import us.bringardner.parley.mqtt.packet.ConnectPacket;
 import us.bringardner.parley.mqtt.packet.ConnectReturnCode;
@@ -51,11 +55,11 @@ import us.bringardner.parley.net.nio.INioHandler;
  */
 public class MqttConnectionHandler implements INioHandler {
 
-	private static final int PROTOCOL_LEVEL = 4;
 	private static final long KEEP_ALIVE_GRACE_PERCENT = 150;
 
 	private final MqttServer server;
-	private final MqttDecoder decoder = new MqttDecoder();
+	private MqttDecoder decoder = new MqttDecoder();
+	private int version = 4;
 	private ClientSession session;
 	private long keepAliveMillis;
 	private boolean refused;
@@ -77,7 +81,16 @@ public class MqttConnectionHandler implements INioHandler {
 		if (refused) {
 			return;
 		}
-		MqttPacket p = decoder.decode(frame);
+		MqttPacket p;
+		try {
+			p = decoder.decode(frame);
+		} catch (MqttProtocolException e) {
+			if (session != null && version >= 5) {
+				disconnect(ReasonCode.MALFORMED_PACKET, e.getMessage());
+				return;
+			}
+			throw e;
+		}
 		if (session == null) {
 			if (!(p instanceof ConnectPacket)) {
 				// MQTT-3.1.0-1: the first packet must be CONNECT
@@ -92,9 +105,21 @@ public class MqttConnectionHandler implements INioHandler {
 		}
 		MqttBroker broker = server.getBroker();
 		switch (p.getType()) {
-		case PUBLISH:
-			reply(connection, broker.publish(session, (PublishPacket) p));
+		case PUBLISH: {
+			PublishPacket pub = (PublishPacket) p;
+			if (version >= 5) {
+				if (pub.getProperties().has(PropertyId.TOPIC_ALIAS)) {
+					disconnect(ReasonCode.TOPIC_ALIAS_INVALID, "Topic aliases are not supported yet");
+					return;
+				}
+				if (pub.getProperties().has(PropertyId.SUBSCRIPTION_IDENTIFIER)) {
+					disconnect(ReasonCode.PROTOCOL_ERROR, "A client may not send a subscription identifier in PUBLISH (MQTT-3.3.4-6)");
+					return;
+				}
+			}
+			reply(connection, broker.publish(session, pub));
 			break;
+		}
 		case PUBREL:
 			reply(connection, broker.release(session, ((PubRelPacket) p).getPacketId()));
 			break;
@@ -105,7 +130,16 @@ public class MqttConnectionHandler implements INioHandler {
 			break;
 		case SUBSCRIBE: {
 			SubscribePacket s = (SubscribePacket) p;
-			List<Integer> granted = broker.subscribe(session, s.getSubscriptions());
+			List<Integer> granted;
+			if (s.getProperties().has(PropertyId.SUBSCRIPTION_IDENTIFIER)) {
+				// subscription identifiers come with step A7c
+				granted = new ArrayList<>();
+				for (int i = 0; i < s.getSubscriptions().size(); i++) {
+					granted.add(ReasonCode.SUBSCRIPTION_IDENTIFIERS_NOT_SUPPORTED.getCode());
+				}
+			} else {
+				granted = broker.subscribe(session, s.getSubscriptions());
+			}
 			reply(connection, new SubAckPacket(s.getPacketId(), granted));
 			// after SUBACK, so the client knows the subscription before the retained messages arrive
 			broker.sendRetained(session, s.getSubscriptions(), granted);
@@ -113,15 +147,18 @@ public class MqttConnectionHandler implements INioHandler {
 		}
 		case UNSUBSCRIBE: {
 			UnsubscribePacket u = (UnsubscribePacket) p;
-			broker.unsubscribe(session, u.getTopicFilters());
-			reply(connection, new UnsubAckPacket(u.getPacketId()));
+			List<Integer> codes = broker.unsubscribe(session, u.getTopicFilters());
+			reply(connection, version >= 5 ? new UnsubAckPacket(u.getPacketId(), codes, MqttProperties.EMPTY) : new UnsubAckPacket(u.getPacketId()));
 			break;
 		}
 		case PINGREQ:
 			reply(connection, new PingRespPacket());
 			break;
 		case DISCONNECT:
-			session.discardWill();
+			// MQTT 5.0: the reason 0x04 asks for the will to be published anyway
+			if (p.getReasonCode() != ReasonCode.DISCONNECT_WITH_WILL_MESSAGE.getCode()) {
+				session.discardWill();
+			}
 			connection.close();
 			break;
 		default:
@@ -132,17 +169,24 @@ public class MqttConnectionHandler implements INioHandler {
 	}
 
 	private void connect(INioConnection connection, ConnectPacket c) throws IOException {
-		if (c.getProtocolLevel() != PROTOCOL_LEVEL) {
+		int level = c.getProtocolLevel();
+		if (!server.isProtocolSupported(level)) {
+			// a client that asks for 5.0 is answered in 5.0, any other in 3.1.1
+			version = level == 5 ? 5 : 4;
 			refuse(connection, ConnectReturnCode.UNACCEPTABLE_PROTOCOL_VERSION);
 			return;
 		}
+		version = level;
+		boolean five = level == 5;
 		String clientId = c.getClientId();
+		boolean assigned = false;
 		if (clientId.isEmpty()) {
-			if (!c.isCleanSession()) {
+			if (!five && !c.isCleanSession()) {
 				refuse(connection, ConnectReturnCode.IDENTIFIER_REJECTED);
 				return;
 			}
 			clientId = "parley-mqtt-" + UUID.randomUUID().toString().replace("-", "");
+			assigned = true;
 		}
 		ConnectReturnCode denied = authenticate(connection, c);
 		if (denied != null) {
@@ -150,11 +194,17 @@ public class MqttConnectionHandler implements INioHandler {
 			return;
 		}
 		MqttBroker broker = server.getBroker();
-		ClientSession s = new ClientSession(clientId, c.isCleanSession(), new Link(connection), server.getMaxPendingWriteBytes());
+		// MQTT 5.0: Clean Start discards the old session; the session lasts past the connection if it has a Session Expiry Interval
+		// (the length of that time is handled with step A7b)
+		Long expiry = c.getProperties().getSessionExpiryInterval();
+		boolean ephemeral = five ? expiry == null || expiry == 0 : c.isCleanSession();
+		ClientSession s = new ClientSession(clientId, c.isCleanSession(), ephemeral, level, new Link(connection),
+				server.getMaxPendingWriteBytes());
 		// nothing is sent to the client until CONNACK is written
 		s.setReady(false);
 		if (c.hasWill()) {
-			s.setWill(new ClientSession.Will(c.getWillTopic(), c.getWillMessage(), c.getWillQos(), c.isWillRetain()));
+			s.setWill(new ClientSession.Will(c.getWillTopic(), c.getWillMessage(), c.getWillQos(), c.isWillRetain(),
+					c.getWillProperties()));
 		}
 		boolean present;
 		try {
@@ -165,6 +215,9 @@ public class MqttConnectionHandler implements INioHandler {
 			return;
 		}
 		session = s;
+		if (five) {
+			decoder = new MqttDecoder(5);
+		}
 		long seconds = c.getKeepAliveSeconds();
 		keepAliveMillis = seconds * 1000 * KEEP_ALIVE_GRACE_PERCENT / 100;
 		if (keepAliveMillis > 0) {
@@ -172,7 +225,15 @@ public class MqttConnectionHandler implements INioHandler {
 		} else {
 			connection.clearDeadline();
 		}
-		reply(connection, new ConnAckPacket(present, ConnectReturnCode.ACCEPTED));
+		if (five) {
+			MqttProperties.Builder pb = MqttProperties.builder().sharedSubscriptionAvailable(false).subscriptionIdentifierAvailable(false);
+			if (assigned) {
+				pb.assignedClientIdentifier(clientId);
+			}
+			reply(connection, new ConnAckPacket(present, 0, pb.build()));
+		} else {
+			reply(connection, new ConnAckPacket(present, ConnectReturnCode.ACCEPTED));
+		}
 		try {
 			broker.resume(s);
 		} catch (IOException e) {
@@ -215,13 +276,29 @@ public class MqttConnectionHandler implements INioHandler {
 
 	private void refuse(INioConnection connection, ConnectReturnCode code) throws IOException {
 		refused = true;
-		connection.write(ByteBuffer.wrap(MqttBroker.bytes(new ConnAckPacket(false, code))));
+		connection.write(ByteBuffer.wrap(MqttBroker.bytes(new ConnAckPacket(false, code), version)));
 		connection.closeAfterFlush();
 	}
 
 	private void reply(INioConnection connection, MqttPacket packet) throws IOException {
 		if (packet != null) {
-			connection.write(ByteBuffer.wrap(MqttBroker.bytes(packet)));
+			connection.write(ByteBuffer.wrap(MqttBroker.bytes(packet, version)));
+		}
+	}
+
+	/** Tells an MQTT 5.0 client why it is disconnected, and closes the connection; an MQTT 3.1.1 client is just closed */
+	private void disconnect(ReasonCode reason, String text) {
+		server.logWarn(session + " is disconnected: " + text);
+		server.getBroker().disconnect(session, reason.getCode());
+	}
+
+	/** A connection past its keep alive (or connect time) is closed; an MQTT 5.0 client is told why */
+	@Override
+	public void onDeadline(INioConnection connection) throws Exception {
+		if (session != null && version >= 5) {
+			server.getBroker().disconnect(session, ReasonCode.KEEP_ALIVE_TIMEOUT.getCode());
+		} else {
+			connection.close();
 		}
 	}
 
@@ -266,6 +343,11 @@ public class MqttConnectionHandler implements INioHandler {
 		@Override
 		public void close() {
 			connection.close();
+		}
+
+		@Override
+		public void closeAfterFlush() {
+			connection.closeAfterFlush();
 		}
 	}
 }

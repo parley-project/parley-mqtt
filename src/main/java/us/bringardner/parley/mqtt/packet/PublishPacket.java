@@ -40,14 +40,21 @@ public class PublishPacket extends MqttPacket {
 	 * has the duplicate flag (MQTT-3.3.1-2), or QoS 1 or 2 has no valid packet identifier
 	 */
 	public PublishPacket(boolean dup, int qos, boolean retain, String topicName, int packetId, byte[] payload) {
-		super(MqttPacketType.PUBLISH);
+		this(dup, qos, retain, topicName, packetId, payload, MqttProperties.EMPTY);
+	}
+
+	/**
+	 * MQTT 5.0: with properties. The topic name may be empty when the properties have a Topic Alias (section 3.3.2.1).
+	 */
+	public PublishPacket(boolean dup, int qos, boolean retain, String topicName, int packetId, byte[] payload, MqttProperties properties) {
+		super(MqttPacketType.PUBLISH, 0, properties);
 		this.qos = requireQos(qos);
 		if (qos == 0 && dup) {
 			throw new IllegalArgumentException("The duplicate flag must be 0 for QoS 0 (MQTT-3.3.1-2)");
 		}
 		this.dup = dup;
 		this.retain = retain;
-		this.topicName = MqttText.requireTopicName(topicName);
+		this.topicName = topicName != null && topicName.isEmpty() && getProperties().has(PropertyId.TOPIC_ALIAS) ? "" : MqttText.requireTopicName(topicName);
 		this.packetId = qos == 0 ? 0 : requirePacketId(packetId);
 		this.payload = payload == null ? new byte[0] : payload;
 	}

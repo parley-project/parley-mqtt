@@ -19,6 +19,8 @@ package us.bringardner.parley.mqtt.session;
 
 import java.util.concurrent.CompletableFuture;
 
+import us.bringardner.parley.mqtt.packet.MqttProperties;
+
 /**
  * A QoS 1 or 2 message a client has sent and not had completed: PUBACK for QoS 1, PUBCOMP for QoS 2. The completion is not part
  * of what a state keeps across a restart; a state that writes to a store gives a message read back from it a new, unobserved one.
@@ -34,6 +36,7 @@ public class OutboundMessage {
 	private final boolean retain;
 	private final CompletableFuture<Void> completion = new CompletableFuture<>();
 	private volatile boolean pubrelSent;
+	private volatile MqttProperties properties = MqttProperties.EMPTY;
 
 	public OutboundMessage(int packetId, String topicName, byte[] payload, int qos, boolean retain) {
 		this.packetId = packetId;
@@ -61,6 +64,15 @@ public class OutboundMessage {
 
 	public boolean isRetain() {
 		return retain;
+	}
+
+	/** @return the MQTT 5.0 properties sent with the message, so a resend carries them too; empty for none */
+	public MqttProperties getProperties() {
+		return properties;
+	}
+
+	public void setProperties(MqttProperties properties) {
+		this.properties = properties == null ? MqttProperties.EMPTY : properties;
 	}
 
 	/** @return completes when the broker has acknowledged the message (PUBACK, or PUBCOMP for QoS 2) */

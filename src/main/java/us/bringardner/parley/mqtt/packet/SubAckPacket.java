@@ -37,14 +37,23 @@ public class SubAckPacket extends MqttPacket {
 
 	/** @throws IllegalArgumentException if packetId is not 1 to 65535, there is no code, or a code is not 0, 1, 2 or 0x80 */
 	public SubAckPacket(int packetId, List<Integer> returnCodes) {
-		super(MqttPacketType.SUBACK);
+		this(packetId, returnCodes, MqttProperties.EMPTY);
+	}
+
+	/**
+	 * MQTT 5.0: with properties; the codes may be any reason code a SUBACK may have
+	 *
+	 * @throws IllegalArgumentException as above, or if a code is not one a SUBACK may have
+	 */
+	public SubAckPacket(int packetId, List<Integer> returnCodes, MqttProperties properties) {
+		super(MqttPacketType.SUBACK, 0, properties);
 		this.packetId = requirePacketId(packetId);
 		if (returnCodes == null || returnCodes.isEmpty()) {
 			throw new IllegalArgumentException("A SUBACK needs at least one return code");
 		}
 		for (Integer code : returnCodes) {
-			if (code == null || !(code >= 0 && code <= 2 || code == FAILURE)) {
-				throw new IllegalArgumentException("SUBACK return code " + code + " is not 0, 1, 2 or 0x80");
+			if (code == null || !(code >= 0 && code <= 2 || ReasonCode.isAllowed(code, MqttPacketType.SUBACK))) {
+				throw new IllegalArgumentException("SUBACK return code " + code + " is not 0, 1, 2 or a failure code");
 			}
 		}
 		this.returnCodes = Collections.unmodifiableList(new ArrayList<>(returnCodes));

@@ -100,6 +100,63 @@ class Wire {
 		throw new MqttProtocolException("The remaining length is longer than four bytes");
 	}
 
+	/** @return a four-byte unsigned integer; the position is after it */
+	static long readInt(ByteBuffer in, String what) throws MqttProtocolException {
+		need(in, 4, what);
+		return in.getInt() & 0xffffffffL;
+	}
+
+	/** @return a variable byte integer (MQTT 5.0, section 1.5.5), at most four bytes */
+	static int readVarInt(ByteBuffer in, String what) throws MqttProtocolException {
+		int value = 0;
+		int shift = 0;
+		for (int i = 0; i < 4; i++) {
+			int b = readByte(in, what);
+			value |= (b & 0x7f) << shift;
+			if ((b & 0x80) == 0) {
+				return value;
+			}
+			shift += 7;
+		}
+		throw new MqttProtocolException(what + " is a variable byte integer longer than four bytes");
+	}
+
+	static void writeShort(java.io.ByteArrayOutputStream out, int v) {
+		out.write(v >> 8);
+		out.write(v);
+	}
+
+	static void writeInt(java.io.ByteArrayOutputStream out, long v) {
+		out.write((int) (v >> 24));
+		out.write((int) (v >> 16));
+		out.write((int) (v >> 8));
+		out.write((int) v);
+	}
+
+	static void writeBinary(java.io.ByteArrayOutputStream out, byte[] b) {
+		writeShort(out, b.length);
+		out.write(b, 0, b.length);
+	}
+
+	static void writeString(java.io.ByteArrayOutputStream out, String s) {
+		writeBinary(out, us.bringardner.parley.mqtt.packet.MqttText.toBytes(s));
+	}
+
+	static void writeVarInt(java.io.ByteArrayOutputStream out, int value) {
+		if (value < 0 || value > MAX_REMAINING_LENGTH) {
+			throw new IllegalArgumentException("Variable byte integer " + value + " is not 0 to " + MAX_REMAINING_LENGTH);
+		}
+		do {
+			int b = value & 0x7f;
+			value >>>= 7;
+			out.write(value > 0 ? b | 0x80 : b);
+		} while (value > 0);
+	}
+
+	static int varIntSize(int value) {
+		return remainingLengthSize(value);
+	}
+
 	static int remainingLengthSize(int value) {
 		if (value < 128) {
 			return 1;
