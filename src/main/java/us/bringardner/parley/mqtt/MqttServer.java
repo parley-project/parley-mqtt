@@ -21,8 +21,10 @@ import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
+import us.bringardner.parley.core.NamedExecutors;
 import us.bringardner.parley.core.NamedThreadFactory;
 import us.bringardner.parley.core.setting.SettingDescriptor;
 import us.bringardner.parley.core.setting.SettingType;
@@ -72,9 +74,29 @@ public class MqttServer extends NioServer {
 	public static final String PROPERTY_MAX_PENDING_WRITE_BYTES = "maxPendingWriteBytes";
 	public static final long DEFAULT_MAX_PENDING_WRITE_BYTES = 1024 * 1024;
 
+	/** Setting: the most QoS 1 and 2 messages sent to one client and not yet acknowledged */
+	public static final String PROPERTY_MAX_INFLIGHT = "maxInflight";
+	public static final int DEFAULT_MAX_INFLIGHT = MqttBrokerOptions.DEFAULT_MAX_INFLIGHT;
+	/** Setting: the most QoS 1 and 2 messages held for one client */
+	public static final String PROPERTY_MAX_QUEUED_MESSAGES = "maxQueuedMessages";
+	public static final int DEFAULT_MAX_QUEUED_MESSAGES = MqttBrokerOptions.DEFAULT_MAX_QUEUED_MESSAGES;
+	/** Setting: dropOldest, dropNewest or reject: what happens to a message for a client whose queue is full */
+	public static final String PROPERTY_QUEUE_FULL_POLICY = "queueFullPolicy";
+	public static final String DEFAULT_QUEUE_FULL_POLICY = "dropOldest";
+	/** Setting: how long a client may be offline before its session is deleted */
+	public static final String PROPERTY_SESSION_EXPIRY = "sessionExpiry";
+	public static final long DEFAULT_SESSION_EXPIRY = MqttBrokerOptions.DEFAULT_SESSION_EXPIRY;
+	/** Setting: the most offline sessions kept in memory */
+	public static final String PROPERTY_MAX_OFFLINE_SESSIONS = "maxOfflineSessions";
+	public static final int DEFAULT_MAX_OFFLINE_SESSIONS = MqttBrokerOptions.DEFAULT_MAX_OFFLINE_SESSIONS;
+	/** Setting: how often expired sessions are looked for */
+	public static final String PROPERTY_SWEEP_INTERVAL = "sweepInterval";
+	public static final long DEFAULT_SWEEP_INTERVAL = 60000;
+
 	private MqttBroker broker;
 	private boolean ownsBroker;
 	private ExecutorService ownExecutor;
+	private ScheduledExecutorService sweeper;
 
 	private Boolean syncWrites;
 	private Boolean allowAnonymous;
@@ -82,6 +104,12 @@ public class MqttServer extends NioServer {
 	private Long connectTimeout;
 	private Integer handlerThreads;
 	private Long maxPendingWriteBytes;
+	private Integer maxInflight;
+	private Integer maxQueuedMessages;
+	private String queueFullPolicy;
+	private Long sessionExpiry;
+	private Integer maxOfflineSessions;
+	private Long sweepInterval;
 
 	/** A server that makes its own broker from the dataStore setting */
 	public MqttServer() {
@@ -123,7 +151,7 @@ public class MqttServer extends NioServer {
 				if (root == null) {
 					return new IllegalStateException("The MQTT server needs a place to keep its messages: set " + propertyName(PROPERTY_DATA_STORE));
 				}
-				MqttBroker made = new MqttBroker(root, isSyncWrites());
+				MqttBroker made = new MqttBroker(root, isSyncWrites(), makeOptions());
 				try {
 					made.open();
 				} catch (IOException | RuntimeException e) {
@@ -131,6 +159,16 @@ public class MqttServer extends NioServer {
 				}
 				broker = made;
 				ownsBroker = true;
+				// sessions that expired while the server was down are found now, then as often as the interval says
+				int gone = made.sweepExpired();
+				if (gone > 0) {
+					logInfo(gone + " expired sessions were deleted at start");
+				}
+				long every = getSweepInterval();
+				if (every > 0) {
+					sweeper = NamedExecutors.singleThreadScheduled("mqtt-sweep");
+					sweeper.scheduleWithFixedDelay(() -> sweep(made), every, every, TimeUnit.MILLISECONDS);
+				}
 			}
 			if (getHandlerExecutor() == null) {
 				ownExecutor = Executors.newFixedThreadPool(Math.max(1, getHandlerThreads()), NamedThreadFactory.numbered("mqtt-handler-"));
@@ -140,12 +178,105 @@ public class MqttServer extends NioServer {
 		return null;
 	}
 
+	private void sweep(MqttBroker b) {
+		try {
+			int gone = b.sweepExpired();
+			if (gone > 0) {
+				logInfo(gone + " expired sessions were deleted");
+			}
+		} catch (RuntimeException e) {
+			logWarn("Looking for expired sessions failed", e);
+		}
+	}
+
+	private MqttBrokerOptions makeOptions() {
+		MqttBrokerOptions o = new MqttBrokerOptions();
+		o.setMaxInflight(getMaxInflight());
+		o.setMaxQueuedMessages(getMaxQueuedMessages());
+		o.setQueueFullPolicy(parsePolicy(getQueueFullPolicy()));
+		o.setSessionExpiry(getSessionExpiry());
+		o.setMaxOfflineSessions(getMaxOfflineSessions());
+		return o;
+	}
+
+	static MqttBrokerOptions.QueueFullPolicy parsePolicy(String word) {
+		switch (word.trim().toLowerCase()) {
+		case "dropoldest":
+			return MqttBrokerOptions.QueueFullPolicy.DROP_OLDEST;
+		case "dropnewest":
+			return MqttBrokerOptions.QueueFullPolicy.DROP_NEWEST;
+		case "reject":
+			return MqttBrokerOptions.QueueFullPolicy.REJECT;
+		default:
+			throw new IllegalArgumentException("queueFullPolicy is dropOldest, dropNewest or reject, not " + word);
+		}
+	}
+
+	public int getMaxInflight() {
+		Integer v = maxInflight;
+		return Math.max(1, Math.min(65535, v != null ? v : getIntProperty(propertyName(PROPERTY_MAX_INFLIGHT), DEFAULT_MAX_INFLIGHT)));
+	}
+
+	public void setMaxInflight(int v) {
+		maxInflight = v;
+	}
+
+	public int getMaxQueuedMessages() {
+		Integer v = maxQueuedMessages;
+		return Math.max(1, v != null ? v : getIntProperty(propertyName(PROPERTY_MAX_QUEUED_MESSAGES), DEFAULT_MAX_QUEUED_MESSAGES));
+	}
+
+	public void setMaxQueuedMessages(int v) {
+		maxQueuedMessages = v;
+	}
+
+	public String getQueueFullPolicy() {
+		String v = queueFullPolicy;
+		return v != null ? v : getProperty(propertyName(PROPERTY_QUEUE_FULL_POLICY), DEFAULT_QUEUE_FULL_POLICY);
+	}
+
+	public void setQueueFullPolicy(String v) {
+		parsePolicy(v);
+		queueFullPolicy = v;
+	}
+
+	public long getSessionExpiry() {
+		Long v = sessionExpiry;
+		return Math.max(1, v != null ? v : getDuration(propertyName(PROPERTY_SESSION_EXPIRY), DEFAULT_SESSION_EXPIRY));
+	}
+
+	public void setSessionExpiry(long v) {
+		sessionExpiry = v;
+	}
+
+	public int getMaxOfflineSessions() {
+		Integer v = maxOfflineSessions;
+		return Math.max(1, v != null ? v : getIntProperty(propertyName(PROPERTY_MAX_OFFLINE_SESSIONS), DEFAULT_MAX_OFFLINE_SESSIONS));
+	}
+
+	public void setMaxOfflineSessions(int v) {
+		maxOfflineSessions = v;
+	}
+
+	/** @return milliseconds between looks for expired sessions; 0 for none while running */
+	public long getSweepInterval() {
+		Long v = sweepInterval;
+		return Math.max(0, v != null ? v : getDuration(propertyName(PROPERTY_SWEEP_INTERVAL), DEFAULT_SWEEP_INTERVAL));
+	}
+
+	public void setSweepInterval(long v) {
+		sweepInterval = v;
+	}
+
 	@Override
 	protected void afterRun() {
 		super.afterRun();
 		ExecutorService executor;
+		ScheduledExecutorService sweep;
 		MqttBroker toClose = null;
 		synchronized (this) {
+			sweep = sweeper;
+			sweeper = null;
 			executor = ownExecutor;
 			ownExecutor = null;
 			if (executor != null) {
@@ -155,6 +286,14 @@ public class MqttServer extends NioServer {
 				toClose = broker;
 				broker = null;
 				ownsBroker = false;
+			}
+		}
+		if (sweep != null) {
+			sweep.shutdownNow();
+			try {
+				sweep.awaitTermination(10, TimeUnit.SECONDS);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
 			}
 		}
 		if (executor != null) {
@@ -281,6 +420,56 @@ public class MqttServer extends NioServer {
 				.advanced(true)
 				.setter(value -> setMaxPendingWriteBytes(Long.parseLong(value.trim())))
 				.getter(() -> String.valueOf(getMaxPendingWriteBytes()))
+				.build());
+		ret.add(SettingDescriptor.builder(PROPERTY_MAX_INFLIGHT, SettingType.WHOLE_NUMBER)
+				.label("Most messages in flight")
+				.description("The most QoS 1 and 2 messages sent to one client and not yet acknowledged. More wait in the client's queue.")
+				.defaultValue(String.valueOf(DEFAULT_MAX_INFLIGHT))
+				.min(1).max(65535)
+				.setter(value -> setMaxInflight(Integer.parseInt(value.trim())))
+				.getter(() -> String.valueOf(getMaxInflight()))
+				.build());
+		ret.add(SettingDescriptor.builder(PROPERTY_MAX_QUEUED_MESSAGES, SettingType.WHOLE_NUMBER)
+				.label("Most queued messages")
+				.description("The most QoS 1 and 2 messages held for one client, sent or not. A client that is offline keeps its queue.")
+				.defaultValue(String.valueOf(DEFAULT_MAX_QUEUED_MESSAGES))
+				.min(1)
+				.setter(value -> setMaxQueuedMessages(Integer.parseInt(value.trim())))
+				.getter(() -> String.valueOf(getMaxQueuedMessages()))
+				.build());
+		ret.add(SettingDescriptor.builder(PROPERTY_QUEUE_FULL_POLICY, SettingType.CHOICE)
+				.label("When a queue is full")
+				.description("dropOldest drops the oldest message not yet sent, dropNewest does not queue the new one, reject is dropNewest for MQTT 3.1.1 (which cannot tell the publisher). Each drop is logged.")
+				.defaultValue(DEFAULT_QUEUE_FULL_POLICY)
+				.allowed("dropOldest", "dropNewest", "reject")
+				.setter(value -> setQueueFullPolicy(value.trim()))
+				.getter(this::getQueueFullPolicy)
+				.build());
+		ret.add(SettingDescriptor.builder(PROPERTY_SESSION_EXPIRY, SettingType.TIME_SPAN)
+				.label("Session lifetime")
+				.description("How long a client may be offline before its session, with its subscriptions and queue, is deleted.")
+				.defaultValue(Durations.format(DEFAULT_SESSION_EXPIRY))
+				.min(1)
+				.setter(value -> setSessionExpiry(Durations.parse(value)))
+				.getter(() -> Durations.format(getSessionExpiry()))
+				.build());
+		ret.add(SettingDescriptor.builder(PROPERTY_MAX_OFFLINE_SESSIONS, SettingType.WHOLE_NUMBER)
+				.label("Most offline sessions in memory")
+				.description("The most sessions of clients that are not connected kept in memory. The others are read from the store when the client connects.")
+				.defaultValue(String.valueOf(DEFAULT_MAX_OFFLINE_SESSIONS))
+				.min(1)
+				.advanced(true)
+				.setter(value -> setMaxOfflineSessions(Integer.parseInt(value.trim())))
+				.getter(() -> String.valueOf(getMaxOfflineSessions()))
+				.build());
+		ret.add(SettingDescriptor.builder(PROPERTY_SWEEP_INTERVAL, SettingType.TIME_SPAN)
+				.label("Look for expired sessions every")
+				.description("How often the server looks for sessions that have been offline too long. 0 means only at start.")
+				.defaultValue(Durations.format(DEFAULT_SWEEP_INTERVAL))
+				.min(0)
+				.advanced(true)
+				.setter(value -> setSweepInterval(Durations.parse(value)))
+				.getter(() -> Durations.format(getSweepInterval()))
 				.build());
 		return ret;
 	}

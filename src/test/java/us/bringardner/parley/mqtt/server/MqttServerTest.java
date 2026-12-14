@@ -35,6 +35,7 @@ import org.junit.jupiter.api.Test;
 
 import us.bringardner.parley.files.FileSource;
 import us.bringardner.parley.files.memory.MemoryFileSourceFactory;
+import us.bringardner.parley.mqtt.MqttBrokerOptions;
 import us.bringardner.parley.mqtt.MqttServer;
 import us.bringardner.parley.mqtt.packet.ConnAckPacket;
 import us.bringardner.parley.mqtt.packet.ConnectPacket;
@@ -134,7 +135,7 @@ class MqttServerTest {
 	}
 
 	private static void subscribe(MqttTestClient c, int packetId, String filter) throws IOException {
-		c.send(new SubscribePacket(packetId, List.of(new Subscription(filter, 1))));
+		c.send(new SubscribePacket(packetId, List.of(new Subscription(filter, 0))));
 		SubAckPacket ack = (SubAckPacket) c.read();
 		assertEquals(packetId, ack.getPacketId());
 		assertEquals(List.of(0), ack.getReturnCodes());
@@ -457,4 +458,148 @@ class MqttServerTest {
 			broker.close();
 		}
 	}
+
+	// ------------------------------------------------------------------ outbound QoS 1 and 2, retained, wills
+
+	private static void subscribeAt(MqttTestClient c, int packetId, String filter, int qos) throws IOException {
+		c.send(new SubscribePacket(packetId, List.of(new Subscription(filter, qos))));
+		SubAckPacket ack = (SubAckPacket) c.read();
+		assertEquals(List.of(qos), ack.getReturnCodes());
+	}
+
+	@Test
+	void aQos1MessageIsSentToASubscriberAndAcknowledged() throws Exception {
+		MqttServer s = start();
+		MqttTestClient sub = client(s);
+		MqttTestClient pub = client(s);
+		sub.connect(connect("sub").build());
+		pub.connect(connect("pub").build());
+		subscribeAt(sub, 1, "t", 1);
+		pub.send(publish(1, 5, "t", "m"));
+		assertEquals(5, ((PubAckPacket) pub.read()).getPacketId());
+		PublishPacket got = (PublishPacket) sub.read();
+		assertEquals(1, got.getQos());
+		assertEquals("m", text(got));
+		sub.send(new PubAckPacket(got.getPacketId()));
+		assertNull(sub.readOrNull(300));
+	}
+
+	@Test
+	void anOutboundQos2MessageRunsThePubrecPubrelPubcompExchange() throws Exception {
+		MqttServer s = start();
+		MqttTestClient sub = client(s);
+		MqttTestClient pub = client(s);
+		sub.connect(connect("sub").build());
+		pub.connect(connect("pub").build());
+		subscribeAt(sub, 1, "t", 2);
+		pub.send(publish(2, 9, "t", "twice"));
+		pub.read();
+		pub.send(new PubRelPacket(9));
+		pub.read();
+		PublishPacket got = (PublishPacket) sub.read();
+		assertEquals(2, got.getQos());
+		sub.send(new PubRecPacket(got.getPacketId()));
+		PubRelPacket rel = (PubRelPacket) sub.read();
+		assertEquals(got.getPacketId(), rel.getPacketId());
+		sub.send(new PubCompPacket(rel.getPacketId()));
+		assertNull(sub.readOrNull(300));
+	}
+
+	@Test
+	void aKeptSessionGetsWhatWasPublishedWhileItWasAwayAndUnackedMessagesAgainWithDup() throws Exception {
+		MqttServer s = start();
+		MqttTestClient pub = client(s);
+		pub.connect(connect("pub").build());
+		MqttTestClient sub = client(s);
+		sub.connect(connect("sub").cleanSession(false).build());
+		subscribeAt(sub, 1, "t", 1);
+		pub.send(publish(1, 1, "t", "first"));
+		pub.read();
+		PublishPacket unacked = (PublishPacket) sub.read();
+		assertFalse(unacked.isDup());
+		sub.close();
+		long end = System.currentTimeMillis() + 5000;
+		while (s.getBroker().getClient("sub") != null && System.currentTimeMillis() < end) {
+			Thread.sleep(10);
+		}
+		assertNull(s.getBroker().getClient("sub"), "the server saw the client leave");
+		pub.send(publish(1, 2, "t", "second"));
+		pub.read();
+		MqttTestClient again = client(s);
+		assertTrue(again.connect(connect("sub").cleanSession(false).build()).isSessionPresent());
+		PublishPacket one = (PublishPacket) again.read();
+		assertTrue(one.isDup());
+		assertEquals(unacked.getPacketId(), one.getPacketId());
+		assertEquals("first", text(one));
+		PublishPacket two = (PublishPacket) again.read();
+		assertFalse(two.isDup());
+		assertEquals("second", text(two));
+		again.send(new PubAckPacket(one.getPacketId()));
+		again.send(new PubAckPacket(two.getPacketId()));
+		assertNull(again.readOrNull(300));
+	}
+
+	@Test
+	void aRetainedMessageIsSentAfterSubackWithTheRetainFlag() throws Exception {
+		MqttServer s = start();
+		MqttTestClient pub = client(s);
+		pub.connect(connect("pub").build());
+		pub.send(new PublishPacket(false, 0, true, "r/1", 0, "kept".getBytes(StandardCharsets.UTF_8)));
+		MqttTestClient sub = client(s);
+		sub.connect(connect("sub").build());
+		sub.send(new SubscribePacket(1, List.of(new Subscription("r/#", 0))));
+		assertTrue(sub.read() instanceof SubAckPacket);
+		PublishPacket got = (PublishPacket) sub.read();
+		assertTrue(got.isRetain());
+		assertEquals("kept", text(got));
+	}
+
+	@Test
+	void theWillIsPublishedWhenTheClientVanishesButNotAfterDisconnect() throws Exception {
+		MqttServer s = start();
+		MqttTestClient watcher = client(s);
+		watcher.connect(connect("watcher").build());
+		subscribe(watcher, 1, "will/#");
+		MqttTestClient dies = client(s);
+		dies.connect(connect("dies").will("will/dies", "bye".getBytes(StandardCharsets.UTF_8), 0, false).build());
+		dies.close();
+		assertEquals("bye", text((PublishPacket) watcher.read()));
+
+		MqttTestClient polite = client(s);
+		polite.connect(connect("polite").will("will/polite", "bye".getBytes(StandardCharsets.UTF_8), 0, false).build());
+		polite.send(new DisconnectPacket());
+		assertNull(watcher.readOrNull(500));
+	}
+
+	@Test
+	void theWillIsPublishedWhenAnotherClientTakesOverTheId() throws Exception {
+		MqttServer s = start();
+		MqttTestClient watcher = client(s);
+		watcher.connect(connect("watcher").build());
+		subscribe(watcher, 1, "will/#");
+		MqttTestClient first = client(s);
+		first.connect(connect("same").will("will/same", "taken".getBytes(StandardCharsets.UTF_8), 0, false).build());
+		MqttTestClient second = client(s);
+		second.connect(connect("same").build());
+		assertEquals("taken", text((PublishPacket) watcher.read()));
+		assertTrue(first.closedWithin(5000));
+	}
+
+	@Test
+	void theSessionSettingsAreOnTheServer() throws Exception {
+		MqttServer s = newServer();
+		assertEquals(20, s.getMaxInflight());
+		assertEquals(1000, s.getMaxQueuedMessages());
+		assertEquals("dropOldest", s.getQueueFullPolicy());
+		assertEquals(7L * 24 * 60 * 60 * 1000, s.getSessionExpiry());
+		assertEquals(10000, s.getMaxOfflineSessions());
+		assertThrows(IllegalArgumentException.class, () -> s.setQueueFullPolicy("sometimes"));
+		s.setQueueFullPolicy("reject");
+		s.setMaxInflight(3);
+		s.setSweepInterval(0);
+		start(s);
+		assertEquals(3, s.getBroker().getOptions().getMaxInflight());
+		assertEquals(MqttBrokerOptions.QueueFullPolicy.REJECT, s.getBroker().getOptions().getQueueFullPolicy());
+	}
+
 }

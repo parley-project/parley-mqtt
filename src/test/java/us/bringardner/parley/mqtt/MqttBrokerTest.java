@@ -125,7 +125,8 @@ class MqttBrokerTest {
 		b.connect(a);
 		b.connect(s1);
 		b.connect(s2);
-		assertEquals(List.of(0), b.subscribe(s1, List.of(new Subscription("x/+", 2))), "granted at QoS 0 whatever was asked");
+		assertEquals(List.of(2), b.subscribe(s1, List.of(new Subscription("x/+", 2))), "granted as asked, up to QoS 2");
+		b.subscribe(s1, List.of(new Subscription("x/+", 0)));
 		b.subscribe(s2, List.of(new Subscription("y/#", 0)));
 		assertNull(b.publish(a, publish(0, 0, "x/1", "hello")));
 		assertEquals(1, lb.published().size());

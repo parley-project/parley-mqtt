@@ -83,6 +83,8 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 		public final Map<String, Map<String, Integer>> subscriptions = new LinkedHashMap<>();
 		/** Client IDs of sessions made with clean session set: they end when the client disconnects, so a broker that starts finds them left over from a crash */
 		public final Set<String> cleanSessions = new HashSet<>();
+		/** Client ID to the wall-clock time the client disconnected, for every session read; 0 for a client that was connected when the broker stopped */
+		public final Map<String, Long> disconnectedAt = new LinkedHashMap<>();
 
 		@Override
 		public String toString() {
@@ -277,6 +279,7 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 						meta.put(p.session.getClientId(), new int[] { p.records, p.session.liveEntries() });
 					}
 					r.sessions++;
+					r.disconnectedAt.put(p.session.getClientId(), p.session.getDisconnectedAt());
 					if (p.session.isCleanSession()) {
 						r.cleanSessions.add(p.session.getClientId());
 					}
@@ -549,11 +552,20 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 		}
 	}
 
-	/** Adds a reference to a message to the session's queue */
+	/** Adds a reference to a message to the session's queue; it is sent with the retain flag clear */
 	public void queue(String clientId, long messageId, int qos) throws IOException {
+		queue(clientId, messageId, qos, false);
+	}
+
+	/**
+	 * Adds a reference to a message to the session's queue
+	 *
+	 * @param retain true to send the message with the retain flag set (a retained message delivered because the client subscribed)
+	 */
+	public void queue(String clientId, long messageId, int qos, boolean retain) throws IOException {
 		ByteArrayOutputStream b = new ByteArrayOutputStream();
 		StoreFormat.putLong(b, messageId);
-		b.write(qos);
+		b.write(qos | (retain ? StoreFormat.QUEUED_RETAIN : 0));
 		synchronized (lockFor(clientId)) {
 			append(clientId, StoreFormat.REC_QUEUED, b.toByteArray(), 1);
 			ref(messageId);
@@ -729,8 +741,8 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 			break;
 		case StoreFormat.REC_QUEUED: {
 			long id = b.getLong();
-			int qos = b.get() & 0xff;
-			s.refs().putIfAbsent(id, new QueuedReference(id, qos, ReferenceState.QUEUED, 0));
+			int flags = b.get() & 0xff;
+			s.refs().putIfAbsent(id, new QueuedReference(id, flags & 3, (flags & StoreFormat.QUEUED_RETAIN) != 0, ReferenceState.QUEUED, 0));
 			break;
 		}
 		case StoreFormat.REC_UPDATED: {
@@ -785,7 +797,7 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 		for (QueuedReference q : s.getQueue().values()) {
 			b = new ByteArrayOutputStream();
 			StoreFormat.putLong(b, q.getMessageId());
-			b.write(q.getQos());
+			b.write(q.getQos() | (q.isRetain() ? StoreFormat.QUEUED_RETAIN : 0));
 			recs.add(StoreFormat.record(StoreFormat.REC_QUEUED, b.toByteArray()));
 			if (q.getState() != ReferenceState.QUEUED || q.getPacketId() != 0) {
 				b = new ByteArrayOutputStream();

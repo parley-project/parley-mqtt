@@ -19,7 +19,6 @@ package us.bringardner.parley.mqtt.session;
 
 import java.io.IOException;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * One connected client, as the broker sees it: its client ID, whether its session ends at
@@ -42,13 +41,46 @@ public class ClientSession {
 		void close();
 	}
 
+	/** The message to publish if the connection ends without DISCONNECT */
+	public static class Will {
+		private final String topicName;
+		private final byte[] payload;
+		private final int qos;
+		private final boolean retain;
+
+		public Will(String topicName, byte[] payload, int qos, boolean retain) {
+			this.topicName = topicName;
+			this.payload = payload;
+			this.qos = qos;
+			this.retain = retain;
+		}
+
+		public String getTopicName() {
+			return topicName;
+		}
+
+		public byte[] getPayload() {
+			return payload;
+		}
+
+		public int getQos() {
+			return qos;
+		}
+
+		public boolean isRetain() {
+			return retain;
+		}
+	}
+
 	private final String clientId;
 	private final boolean cleanSession;
 	private final Link link;
 	private final long maxPendingBytes;
-	// packet identifier to message ID, QoS 2 messages published by the client, not yet released
-	private final Map<Integer, Long> inbound = new ConcurrentHashMap<>();
+	private volatile SessionState state;
 	private volatile boolean takenOver;
+	// false from the connection until CONNACK is written: nothing else may be sent before it
+	private volatile boolean ready = true;
+	private volatile Will will;
 
 	/**
 	 * @param maxPendingBytes a QoS 0 message is not sent to the client while more than this many bytes
@@ -69,9 +101,44 @@ public class ClientSession {
 		return cleanSession;
 	}
 
-	/** @return packet identifier to message ID; the broker and the connection's handler change it */
+	/** @return the queue and QoS 2 state of the session; set by the broker when the client connects, null before */
+	public SessionState getState() {
+		return state;
+	}
+
+	public void setState(SessionState state) {
+		this.state = state;
+	}
+
+	/** @return packet identifier to message ID for QoS 2 messages the client published; the broker changes it */
 	public Map<Integer, Long> getInbound() {
-		return inbound;
+		return state.getInbound();
+	}
+
+	/** @return true once the broker may send to the client */
+	public boolean isReady() {
+		return ready;
+	}
+
+	/** Set false while the connection is being made, true once CONNACK is written (see {@link us.bringardner.parley.mqtt.MqttBroker#resume}) */
+	public void setReady(boolean ready) {
+		this.ready = ready;
+	}
+
+	public void setWill(Will will) {
+		this.will = will;
+	}
+
+	/** The client sent DISCONNECT: the will is not published */
+	public void discardWill() {
+		will = null;
+	}
+
+	/** @return the will, which is given up so it is published once; null if there is none or it was discarded */
+	public synchronized Will takeWill() {
+		Will w = will;
+		will = null;
+		return w;
 	}
 
 	/** @return true once another connection has used this client ID */

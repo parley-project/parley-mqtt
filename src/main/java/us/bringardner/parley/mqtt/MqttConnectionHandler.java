@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
 
 import us.bringardner.parley.iam.AuthenticationResult;
@@ -100,11 +101,14 @@ public class MqttConnectionHandler implements INioHandler {
 		case PUBACK:
 		case PUBREC:
 		case PUBCOMP:
-			// answers to messages the server sent at QoS 1 or 2, which it does not do yet
+			broker.acknowledge(session, p);
 			break;
 		case SUBSCRIBE: {
 			SubscribePacket s = (SubscribePacket) p;
-			reply(connection, new SubAckPacket(s.getPacketId(), broker.subscribe(session, s.getSubscriptions())));
+			List<Integer> granted = broker.subscribe(session, s.getSubscriptions());
+			reply(connection, new SubAckPacket(s.getPacketId(), granted));
+			// after SUBACK, so the client knows the subscription before the retained messages arrive
+			broker.sendRetained(session, s.getSubscriptions(), granted);
 			break;
 		}
 		case UNSUBSCRIBE: {
@@ -117,6 +121,7 @@ public class MqttConnectionHandler implements INioHandler {
 			reply(connection, new PingRespPacket());
 			break;
 		case DISCONNECT:
+			session.discardWill();
 			connection.close();
 			break;
 		default:
@@ -146,6 +151,11 @@ public class MqttConnectionHandler implements INioHandler {
 		}
 		MqttBroker broker = server.getBroker();
 		ClientSession s = new ClientSession(clientId, c.isCleanSession(), new Link(connection), server.getMaxPendingWriteBytes());
+		// nothing is sent to the client until CONNACK is written
+		s.setReady(false);
+		if (c.hasWill()) {
+			s.setWill(new ClientSession.Will(c.getWillTopic(), c.getWillMessage(), c.getWillQos(), c.isWillRetain()));
+		}
 		boolean present;
 		try {
 			present = broker.connect(s);
@@ -163,6 +173,12 @@ public class MqttConnectionHandler implements INioHandler {
 			connection.clearDeadline();
 		}
 		reply(connection, new ConnAckPacket(present, ConnectReturnCode.ACCEPTED));
+		try {
+			broker.resume(s);
+		} catch (IOException e) {
+			server.logError("Could not send the queued messages to " + clientId, e);
+			connection.close();
+		}
 	}
 
 	/** @return null if the client may connect, else the return code to refuse it with */

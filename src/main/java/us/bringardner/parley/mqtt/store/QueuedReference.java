@@ -29,10 +29,20 @@ public class QueuedReference {
 	private final int qos;
 	private final ReferenceState state;
 	private final int packetId;
+	private final boolean retain;
 
 	public QueuedReference(long messageId, int qos, ReferenceState state, int packetId) {
+		this(messageId, qos, false, state, packetId);
+	}
+
+	/**
+	 * @param retain true if the message is sent with the retain flag set, which is for a retained message delivered because the
+	 * client subscribed
+	 */
+	public QueuedReference(long messageId, int qos, boolean retain, ReferenceState state, int packetId) {
 		this.messageId = messageId;
 		this.qos = qos;
+		this.retain = retain;
 		this.state = state;
 		this.packetId = packetId;
 	}
@@ -45,6 +55,11 @@ public class QueuedReference {
 		return qos;
 	}
 
+	/** @return true if the message is sent with the retain flag set */
+	public boolean isRetain() {
+		return retain;
+	}
+
 	public ReferenceState getState() {
 		return state;
 	}
@@ -55,7 +70,7 @@ public class QueuedReference {
 	}
 
 	QueuedReference with(ReferenceState newState, int newPacketId) {
-		return new QueuedReference(messageId, qos, newState, newPacketId);
+		return new QueuedReference(messageId, qos, retain, newState, newPacketId);
 	}
 
 	@Override

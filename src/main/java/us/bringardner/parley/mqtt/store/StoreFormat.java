@@ -52,6 +52,8 @@ class StoreFormat {
 	static final int REC_SUB_REMOVED = 3;
 	static final int REC_QUEUED = 4;
 	static final int REC_UPDATED = 5;
+	/** In the QoS byte of a queued record: the message is sent with the retain flag set */
+	static final int QUEUED_RETAIN = 0x10;
 	static final int REC_RELEASED = 6;
 	static final int REC_DISCONNECTED = 7;
 	static final int REC_INBOUND_HELD = 8;

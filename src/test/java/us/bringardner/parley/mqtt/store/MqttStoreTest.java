@@ -317,6 +317,34 @@ class MqttStoreTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "memory", "local" })
+	void aQueuedReferenceKeepsItsRetainFlagAndAScanGivesDisconnectTimes(String kind) throws Exception {
+		FileSource root = newRoot(kind);
+		MqttStore s = openStore(root, true);
+		s.createSession("a", false);
+		s.createSession("b", false);
+		StoredMessage m = s.putMessage("t", 2, true, bytes(3, 1));
+		s.queue("a", m.getId(), 1, true);
+		s.queue("a", m.getId() + 1000, 2, false);
+		s.updateReference("a", m.getId(), ReferenceState.SENT, 9);
+		s.endPublish(m.getId());
+		s.markDisconnected("a", 12345L);
+		s.close();
+		open.remove(s);
+		MqttStore again = new MqttStore(root, true);
+		MqttStore.ScanResult r = again.open();
+		open.add(again);
+		assertEquals(12345L, r.disconnectedAt.get("a"));
+		assertEquals(0L, r.disconnectedAt.get("b"), "0: it was connected when the store was closed");
+		QueuedReference q = again.loadSession("a").getQueue().get(m.getId());
+		assertTrue(q.isRetain());
+		assertEquals(1, q.getQos());
+		assertEquals(ReferenceState.SENT, q.getState());
+		assertEquals(9, q.getPacketId());
+		assertFalse(again.loadSession("a").getQueue().get(m.getId() + 1000).isRetain());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "memory", "local" })
 	void retainedMessages(String kind) throws Exception {
 		FileSource root = newRoot(kind);
 		MqttStore s = openStore(root, true);
