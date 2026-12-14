@@ -80,6 +80,15 @@ class StoreLayoutTest {
 		exercise(layout, root, true);
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "A", "A-sharded", "B", "B-sharded", "C" })
+	void sftpFileSource(String layout) throws IOException {
+		FileSource root = SftpSupport.connect();
+		root.mkdirs();
+		toDelete.add(root);
+		exercise(layout, root, true);
+	}
+
 	private static byte[] payload(int id) {
 		byte[] ret = new byte[1500];
 		Arrays.fill(ret, (byte) id);
