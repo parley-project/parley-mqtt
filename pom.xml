@@ -45,6 +45,18 @@
 		<!-- Used directly: logging and settings (BaseObject) -->
 		<dependency>
 			<groupId>us.bringardner.parley</groupId>
+			<artifactId>parley-files-jdbc</artifactId>
+			<version>${project.version}</version>
+			<scope>test</scope>
+		</dependency>
+		<dependency>
+			<groupId>org.hsqldb</groupId>
+			<artifactId>hsqldb</artifactId>
+			<version>2.7.3</version>
+			<scope>test</scope>
+		</dependency>
+		<dependency>
+			<groupId>us.bringardner.parley</groupId>
 			<artifactId>parley-core</artifactId>
 			<version>${project.version}</version>
 		</dependency>

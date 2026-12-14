@@ -71,6 +71,15 @@ class StoreLayoutTest {
 		exercise(layout, root, true);
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "A", "A-sharded", "B", "B-sharded", "C" })
+	void jdbcFileSource(String layout) throws IOException {
+		FileSource root = JdbcSupport.connect(null);
+		root.mkdirs();
+		toDelete.add(root);
+		exercise(layout, root, true);
+	}
+
 	private static byte[] payload(int id) {
 		byte[] ret = new byte[1500];
 		Arrays.fill(ret, (byte) id);

@@ -42,7 +42,7 @@ import us.bringardner.parley.files.memory.MemoryFileSourceFactory;
  * java -cp target/test-classes:target/classes:$(cat target/cp.txt) \
  *     us.bringardner.parley.mqtt.store.bench.StoreBenchmark fs=local sizes=100,1000,10000 sync=true
  * </pre>
- * Options (name=value): fs (memory or local), dir (where the local files go; a temporary directory when
+ * Options (name=value): fs (memory, local or jdbc; jdbc uses url, an in-process HSQLDB by default), dir (where the local files go; a temporary directory when
  * not given), sizes (the numbers of payload files already stored, comma separated), layouts (names, or
  * all), sync (true to sync every write before it returns, as an acknowledgment requires), ops (how many
  * messages are timed at each size), fanout (subscribers of a timed message), refs (subscribers of each
@@ -104,7 +104,7 @@ public final class StoreBenchmark {
 			}
 			opts.put(arg.substring(0, eq), arg.substring(eq + 1));
 		}
-		Set<String> known = new HashSet<>(Arrays.asList("fs", "dir", "sizes", "layouts", "sync", "ops", "fanout", "refs", "bytes", "csv"));
+		Set<String> known = new HashSet<>(Arrays.asList("fs", "dir", "sizes", "layouts", "sync", "ops", "fanout", "refs", "bytes", "csv", "url"));
 		for (String name : opts.keySet()) {
 			if (!known.contains(name)) {
 				throw new IllegalArgumentException("Unknown option " + name + "; the options are " + known);
@@ -141,8 +141,11 @@ public final class StoreBenchmark {
 			} else {
 				base = factory.createTempDirectory("mqttbench");
 			}
+		} else if ("jdbc".equals(config.fs)) {
+			base = JdbcSupport.connect(opts.get("url"));
+			base.mkdirs();
 		} else {
-			throw new IllegalArgumentException("fs is memory or local, not " + config.fs);
+			throw new IllegalArgumentException("fs is memory, local or jdbc, not " + config.fs);
 		}
 
 		List<Result> results = new ArrayList<>();
