@@ -34,6 +34,7 @@ import us.bringardner.parley.files.FileSource;
 import us.bringardner.parley.mqtt.codec.MqttFrameDecoder;
 import us.bringardner.parley.net.sasl.SaslMechanisms;
 import us.bringardner.parley.net.nio.NioServer;
+import us.bringardner.parley.iam.UserRegistry;
 import us.bringardner.parley.net.server.ParleyConnection;
 import us.bringardner.parley.net.server.ServerMain;
 
@@ -138,11 +139,12 @@ public class MqttServer extends NioServer {
 	public static final int DEFAULT_TLS_PORT = 8883;
 
 	/**
-	 * Runs the broker as a service or a standalone process ({@link ServerMain}): a plain server (settings {@value #PROPERTY_PREFIX},
-	 * port 1883) and, when a key store is set, a TLS server ({@value #TLS_PROPERTY_PREFIX}, port 8883), on one broker that is kept in
-	 * the {@code parley.mqtt.dataStore}. The TLS server reads the settings it doesn't have under {@value #TLS_PROPERTY_PREFIX} from
-	 * {@value #PROPERTY_PREFIX}, such as the user registry and the limits, but not the port. With no key store set it says so and
-	 * runs the plain server alone; a key store that can't be used stops the start.
+	 * Runs the broker as a service or a standalone process ({@link ServerMain}). The broker, kept in the
+	 * {@code parley.mqtt.dataStore}, belongs to {@code main} and not to a port: it is opened first and closed last. A server is started
+	 * for each port that is configured, and the protocol is the same on both: a plain one when {@code parley.mqtt.port} is set, and a
+	 * TLS one ({@value #TLS_PROPERTY_PREFIX}, port 8883 unless {@code parley.mqtts.port} says another) when a key store is set. The
+	 * TLS server reads the settings it doesn't have under {@value #TLS_PROPERTY_PREFIX} from {@value #PROPERTY_PREFIX}, such as the
+	 * user registry and the limits, but not the port. A key store that can't be used stops the start, and so does having neither port.
 	 */
 	public static void main(String[] args) throws Exception {
 		ServerMain.run("MqttServer", args, MqttServer::createServices);
@@ -150,67 +152,137 @@ public class MqttServer extends NioServer {
 
 	/** The servers {@link #main} runs, set up from the system properties; none is started */
 	static List<ServerMain.Service> createServices() {
-		MqttServer plain = new MqttServer();
-		List<ServerMain.Service> ret = new ArrayList<>();
-		ret.add(ServerMain.service(plain, "MQTT server"));
+		// never started: it reads the broker's settings, makes the broker and the user registry that the servers share
+		MqttServer owner = new MqttServer();
+		MqttServer plain = null;
+		String plainPort = owner.getProperty(owner.propertyName(PROPERTY_PORT));
+		if (plainPort != null && !plainPort.trim().isEmpty()) {
+			plain = new MqttServer();
+		}
 		MqttServer tls = new MqttServer();
 		tls.setPropertyPrefixes(TLS_PROPERTY_PREFIX, PROPERTY_PREFIX);
 		tls.setName("MQTT server (TLS)");
 		tls.setSecure(true);
 		tls.setPort(tls.getIntProperty(tls.propertyName(PROPERTY_PORT), DEFAULT_TLS_PORT));
+		if (plain == null && !tls.isKeyStoreConfigured()) {
+			throw new IllegalStateException("No MQTT port is configured: set " + owner.propertyName(PROPERTY_PORT) + " for a plain port, or "
+					+ tls.propertyName(PROPERTY_KEY_STORE_NAME) + " for a TLS port");
+		}
+		List<ServerMain.Service> ret = new ArrayList<>();
+		ret.add(new BrokerService(owner));
+		if (plain != null) {
+			ret.add(new SharingService(ServerMain.service(plain, "MQTT server"), plain, owner, false));
+		}
 		if (tls.isKeyStoreConfigured()) {
-			ServerMain.Service s = ServerMain.service(tls, "MQTT server (TLS)");
-			ret.add(new ServerMain.Service() {
-				@Override
-				public String name() {
-					return s.name();
-				}
-
-				@Override
-				public void startAndWait(long timeoutMillis) throws IOException {
-					// the plain server started first, and made the broker
-					MqttBroker b = plain.getBroker();
-					if (b == null) {
-						throw new IOException("The plain MQTT server has no broker to share");
-					}
-					tls.useBroker(b);
-					// the same users on both ports, unless the TLS server's own settings name a registry
-					String own = tls.getProperty(tls.propertyName(AUTHENTICATION_PROVIDER_PROPERTY));
-					if (own == null || own.trim().isEmpty()) {
-						tls.setUserRegistry(plain.getUserRegistry());
-					}
-					s.startAndWait(timeoutMillis);
-				}
-
-				@Override
-				public int port() {
-					return s.port();
-				}
-
-				@Override
-				public void stop(long timeoutMillis) throws InterruptedException {
-					s.stop(timeoutMillis);
-				}
-
-				@Override
-				public void awaitStop() throws InterruptedException {
-					s.awaitStop();
-				}
-
-				@Override
-				public int connections() {
-					return s.connections();
-				}
-
-				@Override
-				public List<ParleyConnection> connectionList() {
-					return s.connectionList();
-				}
-			});
+			// its own provider setting wins; else the users of the plain names, the same on both ports
+			String own = tls.getProperty(tls.propertyName(AUTHENTICATION_PROVIDER_PROPERTY));
+			ret.add(new SharingService(ServerMain.service(tls, "MQTT server (TLS)"), tls, owner, own == null || own.trim().isEmpty()));
 		} else {
 			System.out.println("No key store is set (" + tls.propertyName(PROPERTY_KEY_STORE_NAME) + "), so the TLS port is not opened");
 		}
 		return ret;
+	}
+
+	/** The broker as a service: opened before the servers start and closed after they stop (the services stop in reverse order) */
+	private static final class BrokerService implements ServerMain.Service {
+		private final MqttServer owner;
+
+		BrokerService(MqttServer owner) {
+			this.owner = owner;
+		}
+
+		@Override
+		public String name() {
+			return "MQTT broker";
+		}
+
+		@Override
+		public void startAndWait(long timeoutMillis) throws IOException {
+			Throwable why = owner.prepareBrokerOnly();
+			if (why instanceof IOException) {
+				throw (IOException) why;
+			}
+			if (why != null) {
+				throw new IOException(why.getMessage(), why);
+			}
+		}
+
+		@Override
+		public int port() {
+			return 0;
+		}
+
+		@Override
+		public void stop(long timeoutMillis) {
+			owner.closeBroker();
+			owner.closeOwnUserRegistry();
+		}
+
+		@Override
+		public void awaitStop() {
+			// stop is done when it returns
+		}
+	}
+
+	/** A server that serves the broker of {@code owner}, and checks users with the registry of {@code owner} when {@code shareUsers} */
+	private static final class SharingService implements ServerMain.Service {
+		private final ServerMain.Service s;
+		private final MqttServer server;
+		private final MqttServer owner;
+		private final boolean shareUsers;
+
+		SharingService(ServerMain.Service s, MqttServer server, MqttServer owner, boolean shareUsers) {
+			this.s = s;
+			this.server = server;
+			this.owner = owner;
+			this.shareUsers = shareUsers;
+		}
+
+		@Override
+		public String name() {
+			return s.name();
+		}
+
+		@Override
+		public void startAndWait(long timeoutMillis) throws IOException {
+			MqttBroker b = owner.getBroker();
+			if (b == null) {
+				throw new IOException("The MQTT broker is not open");
+			}
+			server.useBroker(b);
+			if (shareUsers) {
+				UserRegistry registry = owner.getUserRegistry();
+				if (registry != null) {
+					server.setUserRegistry(registry);
+				}
+			}
+			s.startAndWait(timeoutMillis);
+		}
+
+		@Override
+		public int port() {
+			return s.port();
+		}
+
+		@Override
+		public void stop(long timeoutMillis) throws InterruptedException {
+			s.stop(timeoutMillis);
+		}
+
+		@Override
+		public void awaitStop() throws InterruptedException {
+			s.awaitStop();
+		}
+
+		@Override
+		public int connections() {
+			return s.connections();
+		}
+
+		@Override
+		public List<ParleyConnection> connectionList() {
+			return s.connectionList();
+		}
 	}
 
 	/**
@@ -263,27 +335,9 @@ public class MqttServer extends NioServer {
 		}
 		synchronized (this) {
 			if (broker == null) {
-				FileSource root = getDataStore();
-				if (root == null) {
-					return new IllegalStateException("The MQTT server needs a place to keep its messages: set " + propertyName(PROPERTY_DATA_STORE));
-				}
-				MqttBroker made = new MqttBroker(root, isSyncWrites(), makeOptions());
-				try {
-					made.open();
-				} catch (IOException | RuntimeException e) {
-					return e;
-				}
-				broker = made;
-				ownsBroker = true;
-				// sessions that expired while the server was down are found now, then as often as the interval says
-				int gone = made.sweepExpired();
-				if (gone > 0) {
-					logInfo(gone + " expired sessions were deleted at start");
-				}
-				long every = getSweepInterval();
-				if (every > 0) {
-					sweeper = NamedExecutors.singleThreadScheduled("mqtt-sweep");
-					sweeper.scheduleWithFixedDelay(() -> sweep(made), every, every, TimeUnit.MILLISECONDS);
+				Throwable why = openBroker();
+				if (why != null) {
+					return why;
 				}
 			}
 			if (getHandlerExecutor() == null) {
@@ -292,6 +346,75 @@ public class MqttServer extends NioServer {
 			}
 		}
 		return null;
+	}
+
+	/**
+	 * What {@link #main} does for the broker, with a server that is never started: the framework's preparation (the data store and the
+	 * user registry from the settings), then {@link #openBroker}. The server keeps no listener and no handler threads.
+	 *
+	 * @return why the broker could not be opened, null when it is open
+	 */
+	synchronized Throwable prepareBrokerOnly() {
+		Throwable ret = super.prepareToStart();
+		return ret != null ? ret : openBroker();
+	}
+
+	/**
+	 * Makes and opens the broker this server then owns, from the dataStore and the broker settings, and starts the sweep of expired
+	 * sessions. {@link #main} calls it on a server that is never started, so the broker belongs to {@code main} and not to a port.
+	 *
+	 * @return why the broker could not be opened, null when it is open
+	 */
+	synchronized Throwable openBroker() {
+		FileSource root = getDataStore();
+		if (root == null) {
+			return new IllegalStateException("The MQTT server needs a place to keep its messages: set " + propertyName(PROPERTY_DATA_STORE));
+		}
+		MqttBroker made = new MqttBroker(root, isSyncWrites(), makeOptions());
+		try {
+			made.open();
+		} catch (IOException | RuntimeException e) {
+			return e;
+		}
+		broker = made;
+		ownsBroker = true;
+		// sessions that expired while the server was down are found now, then as often as the interval says
+		int gone = made.sweepExpired();
+		if (gone > 0) {
+			logInfo(gone + " expired sessions were deleted at start");
+		}
+		long every = getSweepInterval();
+		if (every > 0) {
+			sweeper = NamedExecutors.singleThreadScheduled("mqtt-sweep");
+			sweeper.scheduleWithFixedDelay(() -> sweep(made), every, every, TimeUnit.MILLISECONDS);
+		}
+		return null;
+	}
+
+	/** Closes the broker this server made (not one it was given with {@link #useBroker}) and stops its sweep */
+	void closeBroker() {
+		ScheduledExecutorService sweep;
+		MqttBroker toClose = null;
+		synchronized (this) {
+			sweep = sweeper;
+			sweeper = null;
+			if (ownsBroker) {
+				toClose = broker;
+				broker = null;
+				ownsBroker = false;
+			}
+		}
+		if (sweep != null) {
+			sweep.shutdownNow();
+			try {
+				sweep.awaitTermination(10, TimeUnit.SECONDS);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+		}
+		if (toClose != null) {
+			toClose.close();
+		}
 	}
 
 	private void sweep(MqttBroker b) {
@@ -465,28 +588,11 @@ public class MqttServer extends NioServer {
 	protected void afterRun() {
 		super.afterRun();
 		ExecutorService executor;
-		ScheduledExecutorService sweep;
-		MqttBroker toClose = null;
 		synchronized (this) {
-			sweep = sweeper;
-			sweeper = null;
 			executor = ownExecutor;
 			ownExecutor = null;
 			if (executor != null) {
 				setHandlerExecutor(null);
-			}
-			if (ownsBroker) {
-				toClose = broker;
-				broker = null;
-				ownsBroker = false;
-			}
-		}
-		if (sweep != null) {
-			sweep.shutdownNow();
-			try {
-				sweep.awaitTermination(10, TimeUnit.SECONDS);
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
 			}
 		}
 		if (executor != null) {
@@ -500,9 +606,7 @@ public class MqttServer extends NioServer {
 				Thread.currentThread().interrupt();
 			}
 		}
-		if (toClose != null) {
-			toClose.close();
-		}
+		closeBroker();
 	}
 
 	// ------------------------------------------------------------------ settings
