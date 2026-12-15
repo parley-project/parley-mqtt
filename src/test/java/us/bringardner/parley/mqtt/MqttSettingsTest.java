@@ -50,8 +50,6 @@ import us.bringardner.parley.net.server.KnownSettings;
 class MqttSettingsTest {
 
 	/** Read under the plain server's prefix only: the plain server makes the broker */
-	private static final List<String> BROKER_LEVEL = List.of("syncWrites", "maxInflight", "maxQueuedMessages", "queueFullPolicy", "sessionExpiry",
-			"maxOfflineSessions", "sweepInterval");
 	private static final List<String> TLS_KEYS = List.of("secure", "keyStoreName", "keyStorePassword", "keyStoreType", "algorithm", "protocol");
 
 	private static Set<String> propertyConstants(Class<?> c) throws IllegalAccessException {
@@ -151,10 +149,6 @@ class MqttSettingsTest {
 		for (String key : keys(s.getSettingDescriptors())) {
 			if (!k.isKnown("parley.mqtt." + key)) {
 				missing.add("parley.mqtt." + key);
-			}
-			// the TLS server has the settings of the plain one, except the broker's own
-			if (!BROKER_LEVEL.contains(key) && !k.isKnown("parley.mqtts." + key)) {
-				missing.add("parley.mqtts." + key);
 			}
 		}
 		MqttClient c = new MqttClient();

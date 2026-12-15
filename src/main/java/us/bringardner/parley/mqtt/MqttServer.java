@@ -18,7 +18,6 @@
 package us.bringardner.parley.mqtt;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -34,14 +33,14 @@ import us.bringardner.parley.files.FileSource;
 import us.bringardner.parley.mqtt.codec.MqttFrameDecoder;
 import us.bringardner.parley.net.sasl.SaslMechanisms;
 import us.bringardner.parley.net.nio.NioServer;
-import us.bringardner.parley.iam.UserRegistry;
-import us.bringardner.parley.net.server.ParleyConnection;
 import us.bringardner.parley.net.server.ServerMain;
 
 /**
- * An MQTT 3.1.1 and 5.0 server on one port. A NioServer has one port, and its {@code secure} setting makes
- * the whole port TLS, so a broker that offers a plain port and a TLS port runs two of these on one
- * {@link MqttBroker}.
+ * An MQTT 3.1.1 and 5.0 server. It listens on its own port ({@code port}, 1883) and, as any NioServer, on the
+ * listeners of its {@code listeners} setting, so one server and one {@link MqttBroker} can serve a plain port and a
+ * TLS port: {@code parley.mqtt.port=1883} and {@code parley.mqtt.listeners=tls,8883,,true}. The {@code secure} setting
+ * makes the own port TLS (a TLS-only broker is {@code port=8883} and {@code secure=true}), and the key store settings
+ * are shared by every secure port. A connection's listener tells a protocol which port it came in on.
  * <p>
  * Without a broker the server makes its own when it starts, from the {@code dataStore} setting, which
  * it requires, and closes it when it stops. Given a broker (the constructor), it uses that one and
@@ -133,170 +132,26 @@ public class MqttServer extends NioServer {
 	private volatile MqttRedirector redirector;
 	private volatile SaslMechanisms saslMechanisms;
 
-	/** The prefix of the settings of the TLS server {@link #main} starts; the ones it doesn't set are read under {@value #PROPERTY_PREFIX} */
-	public static final String TLS_PROPERTY_PREFIX = "parley.mqtts";
-	/** The port of the TLS server {@link #main} starts, unless {@code parley.mqtts.port} says another */
-	public static final int DEFAULT_TLS_PORT = 8883;
-
 	/**
-	 * Runs the broker as a service or a standalone process ({@link ServerMain}). The broker, kept in the
-	 * {@code parley.mqtt.dataStore}, belongs to {@code main} and not to a port: it is opened first and closed last. A server is started
-	 * for each port that is configured, and the protocol is the same on both: a plain one when {@code parley.mqtt.port} is set, and a
-	 * TLS one ({@value #TLS_PROPERTY_PREFIX}, port 8883 unless {@code parley.mqtts.port} says another) when a key store is set. The
-	 * TLS server reads the settings it doesn't have under {@value #TLS_PROPERTY_PREFIX} from {@value #PROPERTY_PREFIX}, such as the
-	 * user registry and the limits, but not the port. A key store that can't be used stops the start, and so does having neither port.
+	 * Runs the broker as a service or a standalone process ({@link ServerMain}): one server, which opens the broker kept in the
+	 * {@code parley.mqtt.dataStore} when it starts and closes it when it stops. It listens on {@code parley.mqtt.port} and on the
+	 * {@code parley.mqtt.listeners}; for a TLS port set {@code parley.mqtt.secure} (the own port) or name a listener with secure
+	 * true, and the key store. The own port has to be set: nothing is opened by default. A key store that can't be used stops the start.
 	 */
 	public static void main(String[] args) throws Exception {
 		ServerMain.run("MqttServer", args, MqttServer::createServices);
 	}
 
-	/** The servers {@link #main} runs, set up from the system properties; none is started */
+	/** The server {@link #main} runs, set up from the system properties; it is not started */
 	static List<ServerMain.Service> createServices() {
-		// never started: it reads the broker's settings, makes the broker and the user registry that the servers share
-		MqttServer owner = new MqttServer();
-		MqttServer plain = null;
-		String plainPort = owner.getProperty(owner.propertyName(PROPERTY_PORT));
-		if (plainPort != null && !plainPort.trim().isEmpty()) {
-			plain = new MqttServer();
+		MqttServer server = new MqttServer();
+		String port = server.getProperty(server.propertyName(PROPERTY_PORT));
+		if (port == null || port.trim().isEmpty()) {
+			throw new IllegalStateException("No MQTT port is configured: set " + server.propertyName(PROPERTY_PORT) + " (with "
+					+ server.propertyName(PROPERTY_SECURE) + "=true and a key store for TLS), and " + server.propertyName(PROPERTY_LISTENERS)
+					+ " for more ports");
 		}
-		MqttServer tls = new MqttServer();
-		tls.setPropertyPrefixes(TLS_PROPERTY_PREFIX, PROPERTY_PREFIX);
-		tls.setName("MQTT server (TLS)");
-		tls.setSecure(true);
-		tls.setPort(tls.getIntProperty(tls.propertyName(PROPERTY_PORT), DEFAULT_TLS_PORT));
-		if (plain == null && !tls.isKeyStoreConfigured()) {
-			throw new IllegalStateException("No MQTT port is configured: set " + owner.propertyName(PROPERTY_PORT) + " for a plain port, or "
-					+ tls.propertyName(PROPERTY_KEY_STORE_NAME) + " for a TLS port");
-		}
-		List<ServerMain.Service> ret = new ArrayList<>();
-		ret.add(new BrokerService(owner));
-		if (plain != null) {
-			ret.add(new SharingService(ServerMain.service(plain, "MQTT server"), plain, owner, false));
-		}
-		if (tls.isKeyStoreConfigured()) {
-			// its own provider setting wins; else the users of the plain names, the same on both ports
-			String own = tls.getProperty(tls.propertyName(AUTHENTICATION_PROVIDER_PROPERTY));
-			ret.add(new SharingService(ServerMain.service(tls, "MQTT server (TLS)"), tls, owner, own == null || own.trim().isEmpty()));
-		} else {
-			System.out.println("No key store is set (" + tls.propertyName(PROPERTY_KEY_STORE_NAME) + "), so the TLS port is not opened");
-		}
-		return ret;
-	}
-
-	/** The broker as a service: opened before the servers start and closed after they stop (the services stop in reverse order) */
-	private static final class BrokerService implements ServerMain.Service {
-		private final MqttServer owner;
-
-		BrokerService(MqttServer owner) {
-			this.owner = owner;
-		}
-
-		@Override
-		public String name() {
-			return "MQTT broker";
-		}
-
-		@Override
-		public void startAndWait(long timeoutMillis) throws IOException {
-			Throwable why = owner.prepareBrokerOnly();
-			if (why instanceof IOException) {
-				throw (IOException) why;
-			}
-			if (why != null) {
-				throw new IOException(why.getMessage(), why);
-			}
-		}
-
-		@Override
-		public int port() {
-			return 0;
-		}
-
-		@Override
-		public void stop(long timeoutMillis) {
-			owner.closeBroker();
-			owner.closeOwnUserRegistry();
-		}
-
-		@Override
-		public void awaitStop() {
-			// stop is done when it returns
-		}
-	}
-
-	/** A server that serves the broker of {@code owner}, and checks users with the registry of {@code owner} when {@code shareUsers} */
-	private static final class SharingService implements ServerMain.Service {
-		private final ServerMain.Service s;
-		private final MqttServer server;
-		private final MqttServer owner;
-		private final boolean shareUsers;
-
-		SharingService(ServerMain.Service s, MqttServer server, MqttServer owner, boolean shareUsers) {
-			this.s = s;
-			this.server = server;
-			this.owner = owner;
-			this.shareUsers = shareUsers;
-		}
-
-		@Override
-		public String name() {
-			return s.name();
-		}
-
-		@Override
-		public void startAndWait(long timeoutMillis) throws IOException {
-			MqttBroker b = owner.getBroker();
-			if (b == null) {
-				throw new IOException("The MQTT broker is not open");
-			}
-			server.useBroker(b);
-			if (shareUsers) {
-				UserRegistry registry = owner.getUserRegistry();
-				if (registry != null) {
-					server.setUserRegistry(registry);
-				}
-			}
-			s.startAndWait(timeoutMillis);
-		}
-
-		@Override
-		public int port() {
-			return s.port();
-		}
-
-		@Override
-		public void stop(long timeoutMillis) throws InterruptedException {
-			s.stop(timeoutMillis);
-		}
-
-		@Override
-		public void awaitStop() throws InterruptedException {
-			s.awaitStop();
-		}
-
-		@Override
-		public int connections() {
-			return s.connections();
-		}
-
-		@Override
-		public List<ParleyConnection> connectionList() {
-			return s.connectionList();
-		}
-	}
-
-	/**
-	 * The full name of a setting the plain and the TLS server share: the TLS server's own, else the plain server's. A server with one
-	 * prefix reads its own.
-	 */
-	private String sharedName(String name) {
-		String found = getInheritedPropertyName(name);
-		return found != null ? found : propertyName(name);
-	}
-
-	private synchronized void useBroker(MqttBroker b) {
-		this.broker = b;
-		this.ownsBroker = false;
+		return List.of(ServerMain.service(server, "MQTT server"));
 	}
 
 	/** A server that makes its own broker from the dataStore setting */
@@ -349,19 +204,8 @@ public class MqttServer extends NioServer {
 	}
 
 	/**
-	 * What {@link #main} does for the broker, with a server that is never started: the framework's preparation (the data store and the
-	 * user registry from the settings), then {@link #openBroker}. The server keeps no listener and no handler threads.
-	 *
-	 * @return why the broker could not be opened, null when it is open
-	 */
-	synchronized Throwable prepareBrokerOnly() {
-		Throwable ret = super.prepareToStart();
-		return ret != null ? ret : openBroker();
-	}
-
-	/**
 	 * Makes and opens the broker this server then owns, from the dataStore and the broker settings, and starts the sweep of expired
-	 * sessions. {@link #main} calls it on a server that is never started, so the broker belongs to {@code main} and not to a port.
+	 * sessions.
 	 *
 	 * @return why the broker could not be opened, null when it is open
 	 */
@@ -391,7 +235,7 @@ public class MqttServer extends NioServer {
 		return null;
 	}
 
-	/** Closes the broker this server made (not one it was given with {@link #useBroker}) and stops its sweep */
+	/** Closes the broker this server made (not one it was given by the constructor) and stops its sweep */
 	void closeBroker() {
 		ScheduledExecutorService sweep;
 		MqttBroker toClose = null;
@@ -500,7 +344,7 @@ public class MqttServer extends NioServer {
 	/** @return the Response Information sent to a MQTT 5.0 client that asks for it; empty if none is sent */
 	public String getResponseInformation() {
 		String v = responseInformation;
-		return v != null ? v : getProperty(sharedName(PROPERTY_RESPONSE_INFORMATION), DEFAULT_RESPONSE_INFORMATION);
+		return v != null ? v : getProperty(propertyName(PROPERTY_RESPONSE_INFORMATION), DEFAULT_RESPONSE_INFORMATION);
 	}
 
 	public void setResponseInformation(String v) {
@@ -541,7 +385,7 @@ public class MqttServer extends NioServer {
 	/** @return the most topic aliases (0 to 65535) a MQTT 5.0 client may use; 0 if they are off */
 	public int getTopicAliasMaximum() {
 		Integer v = topicAliasMaximum;
-		return Math.max(0, Math.min(65535, v != null ? v : getIntProperty(sharedName(PROPERTY_TOPIC_ALIAS_MAXIMUM), DEFAULT_TOPIC_ALIAS_MAXIMUM)));
+		return Math.max(0, Math.min(65535, v != null ? v : getIntProperty(propertyName(PROPERTY_TOPIC_ALIAS_MAXIMUM), DEFAULT_TOPIC_ALIAS_MAXIMUM)));
 	}
 
 	public void setTopicAliasMaximum(int v) {
@@ -551,7 +395,7 @@ public class MqttServer extends NioServer {
 	/** @return "both", "3.1.1" or "5.0" */
 	public String getProtocolVersions() {
 		String v = protocolVersions;
-		return v != null ? v : getProperty(sharedName(PROPERTY_PROTOCOL_VERSIONS), DEFAULT_PROTOCOL_VERSIONS);
+		return v != null ? v : getProperty(propertyName(PROPERTY_PROTOCOL_VERSIONS), DEFAULT_PROTOCOL_VERSIONS);
 	}
 
 	/** @throws IllegalArgumentException if the value is not both, 3.1.1 or 5.0 */
@@ -622,7 +466,7 @@ public class MqttServer extends NioServer {
 
 	public boolean isAllowAnonymous() {
 		Boolean v = allowAnonymous;
-		return v != null ? v : getBooleanProperty(sharedName(PROPERTY_ALLOW_ANONYMOUS), DEFAULT_ALLOW_ANONYMOUS);
+		return v != null ? v : getBooleanProperty(propertyName(PROPERTY_ALLOW_ANONYMOUS), DEFAULT_ALLOW_ANONYMOUS);
 	}
 
 	public void setAllowAnonymous(boolean v) {
@@ -631,7 +475,7 @@ public class MqttServer extends NioServer {
 
 	public int getMaxPacketSize() {
 		Integer v = maxPacketSize;
-		return Math.max(1, v != null ? v : getIntProperty(sharedName(PROPERTY_MAX_PACKET_SIZE), DEFAULT_MAX_PACKET_SIZE));
+		return Math.max(1, v != null ? v : getIntProperty(propertyName(PROPERTY_MAX_PACKET_SIZE), DEFAULT_MAX_PACKET_SIZE));
 	}
 
 	public void setMaxPacketSize(int v) {
@@ -641,7 +485,7 @@ public class MqttServer extends NioServer {
 	/** @return milliseconds a connection has to send CONNECT; 0 for no limit */
 	public long getConnectTimeout() {
 		Long v = connectTimeout;
-		return Math.max(0, v != null ? v : getDuration(sharedName(PROPERTY_CONNECT_TIMEOUT), DEFAULT_CONNECT_TIMEOUT));
+		return Math.max(0, v != null ? v : getDuration(propertyName(PROPERTY_CONNECT_TIMEOUT), DEFAULT_CONNECT_TIMEOUT));
 	}
 
 	public void setConnectTimeout(long milliSeconds) {
@@ -650,7 +494,7 @@ public class MqttServer extends NioServer {
 
 	public int getHandlerThreads() {
 		Integer v = handlerThreads;
-		return Math.max(1, v != null ? v : getIntProperty(sharedName(PROPERTY_HANDLER_THREADS), DEFAULT_HANDLER_THREADS));
+		return Math.max(1, v != null ? v : getIntProperty(propertyName(PROPERTY_HANDLER_THREADS), DEFAULT_HANDLER_THREADS));
 	}
 
 	public void setHandlerThreads(int v) {
@@ -659,7 +503,7 @@ public class MqttServer extends NioServer {
 
 	public long getMaxPendingWriteBytes() {
 		Long v = maxPendingWriteBytes;
-		return Math.max(0, v != null ? v : getIntProperty(sharedName(PROPERTY_MAX_PENDING_WRITE_BYTES), (int) DEFAULT_MAX_PENDING_WRITE_BYTES));
+		return Math.max(0, v != null ? v : getIntProperty(propertyName(PROPERTY_MAX_PENDING_WRITE_BYTES), (int) DEFAULT_MAX_PENDING_WRITE_BYTES));
 	}
 
 	public void setMaxPendingWriteBytes(long v) {

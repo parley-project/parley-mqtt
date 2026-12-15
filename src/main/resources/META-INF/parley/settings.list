@@ -1,25 +1,24 @@
 # The settings parley-mqtt reads, for the servers' start-up check (parley-net's KnownSettings:
 # the format is described there). Add a name here when code here starts reading it.
 # The broker's prefixes, so the framework's names (dataStore, port, authenticationProvider, keyStoreName, ...) are known under them:
-# The names the broker and its sessions use are read from parley.mqtt only; the others the TLS server reads from parley.mqtts, else parley.mqtt.
-# parley.mqtt is the plain port, parley.mqtts the TLS port (which falls back to the names of parley.mqtt for the ones it does not set)
+# One server and one prefix: parley.mqtt is the server's own port, and its listeners (parley.mqtt.listeners) are more ports
+# that share every setting, including the key store of the ones that are secure.
 prefix parley.mqtt
-prefix parley.mqtts
-parley.{mqtt,mqtts}.configFile
+parley.mqtt.configFile
 parley.mqtt.syncWrites
-parley.{mqtt,mqtts}.allowAnonymous
-parley.{mqtt,mqtts}.maxPacketSize
-parley.{mqtt,mqtts}.connectTimeout
-parley.{mqtt,mqtts}.handlerThreads
-parley.{mqtt,mqtts}.maxPendingWriteBytes
+parley.mqtt.allowAnonymous
+parley.mqtt.maxPacketSize
+parley.mqtt.connectTimeout
+parley.mqtt.handlerThreads
+parley.mqtt.maxPendingWriteBytes
 parley.mqtt.maxInflight
 parley.mqtt.maxQueuedMessages
 parley.mqtt.queueFullPolicy
 parley.mqtt.sessionExpiry
 parley.mqtt.maxOfflineSessions
-parley.{mqtt,mqtts}.responseInformation
-parley.{mqtt,mqtts}.topicAliasMaximum
-parley.{mqtt,mqtts}.protocolVersions
+parley.mqtt.responseInformation
+parley.mqtt.topicAliasMaximum
+parley.mqtt.protocolVersions
 parley.mqtt.sweepInterval
 # the client (MqttClient, and so MqttPub and MqttSub) and its TLS settings
 parley.mqtt.client.host

@@ -20,6 +20,7 @@ package us.bringardner.parley.mqtt;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
@@ -40,6 +41,7 @@ import org.junit.jupiter.api.io.TempDir;
 import us.bringardner.parley.mqtt.tools.MqttPub;
 import us.bringardner.parley.mqtt.tools.MqttSub;
 import us.bringardner.parley.net.server.KnownSettings;
+import us.bringardner.parley.net.server.ListenerInfo;
 import us.bringardner.parley.net.server.ServerMain;
 
 /**
@@ -91,17 +93,8 @@ class MqttServerMainTest {
 		KnownSettings k = KnownSettings.load();
 		List<String> missing = new ArrayList<>();
 		for (String name : propertyConstants(MqttServer.class)) {
-			// the broker's own settings are read under the plain server's prefix only
-			boolean brokerLevel = List.of("syncWrites", "maxInflight", "maxQueuedMessages", "queueFullPolicy", "sessionExpiry", "maxOfflineSessions",
-					"sweepInterval").contains(name);
-			for (String prefix : new String[] { MqttServer.PROPERTY_PREFIX, MqttServer.TLS_PROPERTY_PREFIX }) {
-				boolean expected = !brokerLevel || prefix.equals(MqttServer.PROPERTY_PREFIX);
-				if (expected && !k.isKnown(prefix + "." + name)) {
-					missing.add(prefix + "." + name);
-				}
-				if (!expected && k.isKnown(prefix + "." + name)) {
-					missing.add("(not read) " + prefix + "." + name);
-				}
+			if (!k.isKnown(MqttServer.PROPERTY_PREFIX + "." + name)) {
+				missing.add(MqttServer.PROPERTY_PREFIX + "." + name);
 			}
 		}
 		for (String name : propertyConstants(MqttClient.class)) {
@@ -110,29 +103,14 @@ class MqttServerMainTest {
 			}
 		}
 		assertEquals(List.of(), missing);
-		// the framework's names under the two prefixes of the broker
-		for (String name : new String[] { "port", "dataStore", "authenticationProvider", "secure", "keyStoreName", "keyStorePassword", "configFile" }) {
+		// the framework's names under the prefix of the broker, the listeners' among them
+		for (String name : new String[] { "port", "dataStore", "authenticationProvider", "secure", "keyStoreName", "keyStorePassword", "configFile",
+				"listeners", "listenerRetryInterval", "listener.tls.maxConnections", "listener.tls.optional", "listener.tls.retryInterval" }) {
 			assertTrue(k.isKnown("parley.mqtt." + name), name);
-			assertTrue(k.isKnown("parley.mqtts." + name), name);
 		}
 		assertFalse(k.isKnown("parley.mqtt.syncWrite"));
-	}
-
-	@Test
-	void withoutAKeyStoreOnlyThePlainServerRuns() throws Exception {
-		set("parley.mqtt.port", "0");
-		set("parley.mqtt.dataStore", temp.resolve("data").toString());
-		set("parley.mqtt.allowAnonymous", "true");
-		List<ServerMain.Service> services = MqttServer.createServices();
-		// the broker and the plain server
-		assertEquals(2, services.size());
-		startAll(services);
-		ServerMain.Service plain = services.get(1);
-		assertTrue(plain.port() > 0);
-		ByteArrayOutputStream err = new ByteArrayOutputStream();
-		assertEquals(0, MqttPub.run(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(plain.port()), "-t", "m/x", "-m", "hi" },
-				new ByteArrayInputStream(new byte[0]), new PrintStream(new ByteArrayOutputStream()), new PrintStream(err), n -> null, null),
-				err.toString());
+		// one prefix: the TLS port is a listener of the same server
+		assertFalse(k.isKnown("parley.mqtts.port"));
 	}
 
 	private void startAll(List<ServerMain.Service> services) throws IOException {
@@ -152,143 +130,195 @@ class MqttServerMainTest {
 		return keys;
 	}
 
+	private void useKeyStore(Path keys) {
+		set("parley.mqtt.keyStoreName", keys.toString());
+		set("parley.mqtt.keyStorePassword", "changeit");
+		set("parley.mqtt.keyStoreType", "PKCS12");
+	}
+
+	private static int pub(String[] args) throws Exception {
+		return pub(args, new ByteArrayOutputStream());
+	}
+
+	private static int pub(String[] args, ByteArrayOutputStream err) throws Exception {
+		return MqttPub.run(args, new ByteArrayInputStream(new byte[0]), new PrintStream(new ByteArrayOutputStream()), new PrintStream(err), n -> null, null);
+	}
+
+	/** @return what the first retained message of the topic filter is, read from the port (TLS or not) */
+	private static String sub(int port, boolean tls, String filter) throws Exception {
+		ByteArrayOutputStream out = new ByteArrayOutputStream();
+		ByteArrayOutputStream err = new ByteArrayOutputStream();
+		String[] args = tls ? new String[] { "-h", "127.0.0.1", "-p", String.valueOf(port), "--tls", "--insecure", "-t", filter, "-C", "1", "-W", "10" }
+				: new String[] { "-h", "127.0.0.1", "-p", String.valueOf(port), "-t", filter, "-C", "1", "-W", "10" };
+		assertEquals(0, MqttSub.run(args, new PrintStream(out, true, StandardCharsets.UTF_8), new PrintStream(err), n -> null, null, false), err.toString());
+		return out.toString(StandardCharsets.UTF_8);
+	}
+
+	/** main runs one server, which listens on its own port */
 	@Test
-	void aTlsPortAloneWorksWithNoPlainServer() throws Exception {
-		Path keys = makeKeyStore();
-		// no parley.mqtt.port: no plain server
-		set("parley.mqtts.port", "0");
+	void aPlainPortIsOneServerOnItsOwnPort() throws Exception {
+		set("parley.mqtt.port", "0");
 		set("parley.mqtt.dataStore", temp.resolve("data").toString());
 		set("parley.mqtt.allowAnonymous", "true");
-		set("parley.mqtts.keyStoreName", keys.toString());
-		set("parley.mqtts.keyStorePassword", "changeit");
-		set("parley.mqtts.keyStoreType", "PKCS12");
 		List<ServerMain.Service> services = MqttServer.createServices();
-		// the broker and the TLS server
-		assertEquals(2, services.size());
-		assertEquals("MQTT broker", services.get(0).name());
-		assertEquals("MQTT server (TLS)", services.get(1).name());
+		assertEquals(1, services.size());
+		assertEquals("MQTT server", services.get(0).name());
 		startAll(services);
-		int tls = services.get(1).port();
-		assertTrue(tls > 0);
+		ServerMain.Service server = services.get(0);
+		assertTrue(server.port() > 0);
+		assertEquals(1, server.listeners().size());
+		assertEquals(server.port(), server.listeners().get(0).getPort());
 		ByteArrayOutputStream err = new ByteArrayOutputStream();
-		assertEquals(0, MqttPub.run(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(tls), "--tls", "--insecure", "-t", "only/x", "-m", "tls only", "-r",
-				"-q", "1" }, new ByteArrayInputStream(new byte[0]), new PrintStream(new ByteArrayOutputStream()), new PrintStream(err), n -> null, null),
-				err.toString());
-		ByteArrayOutputStream out = new ByteArrayOutputStream();
-		err.reset();
-		assertEquals(0, MqttSub.run(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(tls), "--tls", "--insecure", "-t", "only/#", "-C", "1", "-W", "10" },
-				new PrintStream(out, true, StandardCharsets.UTF_8), new PrintStream(err), n -> null, null, false), err.toString());
-		assertEquals("tls only\n", out.toString(StandardCharsets.UTF_8));
+		assertEquals(0, pub(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(server.port()), "-t", "m/x", "-m", "hi" }, err), err.toString());
 	}
 
+	/** A TLS-only broker is its own port made secure: no listener and no second server */
 	@Test
-	void withNeitherPortConfiguredTheStartIsRefusedAndNamesBothSettings() {
+	void aTlsOnlyBrokerIsItsOwnPortSecure() throws Exception {
+		set("parley.mqtt.port", "0");
+		set("parley.mqtt.secure", "true");
 		set("parley.mqtt.dataStore", temp.resolve("data").toString());
-		IllegalStateException e = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, MqttServer::createServices);
-		assertTrue(e.getMessage().contains("parley.mqtt.port") && e.getMessage().contains("parley.mqtts.keyStoreName"), e.getMessage());
+		set("parley.mqtt.allowAnonymous", "true");
+		useKeyStore(makeKeyStore());
+		List<ServerMain.Service> services = MqttServer.createServices();
+		assertEquals(1, services.size());
+		startAll(services);
+		int tls = services.get(0).port();
+		assertTrue(tls > 0);
+		assertEquals(1, services.get(0).listeners().size());
+		assertTrue(services.get(0).listeners().get(0).isSecure());
+		ByteArrayOutputStream err = new ByteArrayOutputStream();
+		assertEquals(0, pub(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(tls), "--tls", "--insecure", "-t", "only/x", "-m", "tls only", "-r", "-q",
+				"1" }, err), err.toString());
+		assertEquals("tls only\n", sub(tls, true, "only/#"));
+	}
+
+	/** The own port plain and a TLS listener: one server, one broker, two ports */
+	@Test
+	void aPlainPortAndATlsListenerShareOneBroker() throws Exception {
+		set("parley.mqtt.port", "0");
+		set("parley.mqtt.listeners", "tls,0,127.0.0.1,true");
+		set("parley.mqtt.dataStore", temp.resolve("data").toString());
+		set("parley.mqtt.allowAnonymous", "true");
+		useKeyStore(makeKeyStore());
+
+		List<ServerMain.Service> services = MqttServer.createServices();
+		assertEquals(1, services.size());
+		startAll(services);
+		List<ListenerInfo> ports = services.get(0).listeners();
+		assertEquals(2, ports.size());
+		assertEquals("main", ports.get(0).getName());
+		assertFalse(ports.get(0).isSecure());
+		assertEquals("tls", ports.get(1).getName());
+		assertTrue(ports.get(1).isSecure());
+		assertNotEquals(ports.get(0).getPort(), ports.get(1).getPort());
+
+		// published on the plain port, read through the TLS port
+		ByteArrayOutputStream err = new ByteArrayOutputStream();
+		assertEquals(0, pub(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(ports.get(0).getPort()), "-t", "shared/x", "-m", "one broker", "-r", "-q",
+				"1" }, err), err.toString());
+		assertEquals("one broker\n", sub(ports.get(1).getPort(), true, "shared/#"));
+	}
+
+	/** Every port checks users with the registry of the one server */
+	@Test
+	void everyPortChecksUsersWithTheRegistryOfTheServer() throws Exception {
+		Path users = temp.resolve("users.txt");
+		java.nio.file.Files.writeString(users, "tony,secret,\n");
+		set("parley.mqtt.port", "0");
+		set("parley.mqtt.listeners", "tls,0,127.0.0.1,true");
+		set("parley.mqtt.dataStore", temp.resolve("data").toString());
+		set("parley.mqtt.authenticationProvider", us.bringardner.parley.net.server.FileUserRegistry.class.getName());
+		set("parley.mqtt.file", users.toString());
+		useKeyStore(makeKeyStore());
+		List<ServerMain.Service> services = MqttServer.createServices();
+		startAll(services);
+		int plain = services.get(0).listeners().get(0).getPort();
+		int tls = services.get(0).listeners().get(1).getPort();
+		ByteArrayOutputStream err = new ByteArrayOutputStream();
+		assertEquals(0, pub(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(tls), "--tls", "--insecure", "-t", "u/x", "-m", "m", "-u", "tony", "-P",
+				"secret" }, err), err.toString());
+		err.reset();
+		assertEquals(1, pub(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(tls), "--tls", "--insecure", "-t", "u/x", "-m", "m", "-u", "tony", "-P",
+				"wrong" }, err));
+		assertTrue(err.toString().contains("BAD_USER_NAME_OR_PASSWORD"), err.toString());
+		// and no user is not allowed on either port
+		err.reset();
+		assertEquals(1, pub(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(plain), "-t", "u/x", "-m", "m" }, err));
+		err.reset();
+		assertEquals(1, pub(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(tls), "--tls", "--insecure", "-t", "u/x", "-m", "m" }, err));
 	}
 
 	@Test
-	void theBrokerIsClosedAfterTheServersAndAMissingDataStoreIsRefused() throws Exception {
+	void withoutTheOwnPortConfiguredTheStartIsRefusedAndNamesTheSetting() {
+		set("parley.mqtt.dataStore", temp.resolve("data").toString());
+		set("parley.mqtt.listeners", "tls,8883,,true");
+		IllegalStateException e = assertThrows(IllegalStateException.class, MqttServer::createServices);
+		assertTrue(e.getMessage().contains("parley.mqtt.port"), e.getMessage());
+	}
+
+	@Test
+	void aMissingDataStoreIsRefused() throws Exception {
 		set("parley.mqtt.port", "0");
 		List<ServerMain.Service> services = MqttServer.createServices();
-		java.io.IOException e = org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, () -> services.get(0).startAndWait(15000));
+		IOException e = assertThrows(IOException.class, () -> services.get(0).startAndWait(15000));
 		assertTrue(e.getMessage().contains("parley.mqtt.dataStore"), e.getMessage());
 	}
 
 	@Test
-	void withAKeyStoreThePlainAndTheTlsServerShareOneBroker() throws Exception {
-		Path keys = temp.resolve("broker.p12");
-		Process keytool = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "keytool").toString(), "-genkeypair", "-alias", "broker",
-				"-keyalg", "RSA", "-keysize", "2048", "-validity", "2", "-dname", "CN=localhost", "-storetype", "PKCS12", "-keystore",
-				keys.toString(), "-storepass", "changeit", "-keypass", "changeit").redirectErrorStream(true).start();
-		keytool.getInputStream().readAllBytes();
-		assertEquals(0, keytool.waitFor());
+	void aKeyStoreThatCannotBeUsedStopsTheStart() throws Exception {
 		set("parley.mqtt.port", "0");
-		set("parley.mqtts.port", "0");
+		set("parley.mqtt.listeners", "tls,0,127.0.0.1,true");
 		set("parley.mqtt.dataStore", temp.resolve("data").toString());
-		// the TLS server reads what it does not set from the plain server's names
+		set("parley.mqtt.keyStoreName", temp.resolve("not-there.p12").toString());
+		set("parley.mqtt.keyStorePassword", "changeit");
+		List<ServerMain.Service> services = MqttServer.createServices();
+		assertThrows(IOException.class, () -> services.get(0).startAndWait(15000));
+	}
+
+	/** An optional TLS listener that can't open is down, and the broker serves the plain port */
+	@Test
+	void anOptionalListenerThatCannotOpenLeavesTheOthersRunning() throws Exception {
+		set("parley.mqtt.port", "0");
+		// no key store: the secure listener can't open
+		set("parley.mqtt.listeners", "tls,0,127.0.0.1,true");
+		set("parley.mqtt.listener.tls.optional", "true");
+		set("parley.mqtt.dataStore", temp.resolve("data").toString());
 		set("parley.mqtt.allowAnonymous", "true");
-		set("parley.mqtts.keyStoreName", keys.toString());
-		set("parley.mqtts.keyStorePassword", "changeit");
-		set("parley.mqtts.keyStoreType", "PKCS12");
-
-		List<ServerMain.Service> services = MqttServer.createServices();
-		assertEquals(3, services.size());
-		startAll(services);
-		int plain = services.get(1).port();
-		int tls = services.get(2).port();
-		assertTrue(plain > 0 && tls > 0);
-		assertNotEquals(plain, tls);
-
-		// published on the plain port, read through the TLS port
-		ByteArrayOutputStream err = new ByteArrayOutputStream();
-		assertEquals(0, MqttPub.run(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(plain), "-t", "shared/x", "-m", "one broker", "-r", "-q", "1" },
-				new ByteArrayInputStream(new byte[0]), new PrintStream(new ByteArrayOutputStream()), new PrintStream(err), n -> null, null),
-				err.toString());
-		ByteArrayOutputStream out = new ByteArrayOutputStream();
-		err.reset();
-		assertEquals(0, MqttSub.run(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(tls), "--tls", "--insecure", "-t", "shared/#", "-C", "1", "-W", "10" },
-				new PrintStream(out, true, StandardCharsets.UTF_8), new PrintStream(err), n -> null, null, false), err.toString());
-		assertEquals("one broker\n", out.toString(StandardCharsets.UTF_8));
-	}
-
-	@Test
-	void theTlsServerChecksUsersWithThePlainServersRegistry() throws Exception {
-		Path keys = temp.resolve("broker.p12");
-		Process keytool = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "keytool").toString(), "-genkeypair", "-alias", "broker",
-				"-keyalg", "RSA", "-keysize", "2048", "-validity", "2", "-dname", "CN=localhost", "-storetype", "PKCS12", "-keystore",
-				keys.toString(), "-storepass", "changeit", "-keypass", "changeit").redirectErrorStream(true).start();
-		keytool.getInputStream().readAllBytes();
-		assertEquals(0, keytool.waitFor());
-		Path users = temp.resolve("users.txt");
-		java.nio.file.Files.writeString(users, "tony,secret,\n");
-		set("parley.mqtt.port", "0");
-		set("parley.mqtts.port", "0");
-		set("parley.mqtt.dataStore", temp.resolve("data").toString());
-		set("parley.mqtt.authenticationProvider", us.bringardner.parley.net.server.FileUserRegistry.class.getName());
-		set("parley.mqtt.file", users.toString());
-		set("parley.mqtts.keyStoreName", keys.toString());
-		set("parley.mqtts.keyStorePassword", "changeit");
-		set("parley.mqtts.keyStoreType", "PKCS12");
 		List<ServerMain.Service> services = MqttServer.createServices();
 		startAll(services);
-		int tls = services.get(2).port();
+		List<ListenerInfo> ports = services.get(0).listeners();
+		assertTrue(ports.get(0).isOpen());
+		assertFalse(ports.get(1).isOpen());
 		ByteArrayOutputStream err = new ByteArrayOutputStream();
-		assertEquals(0, MqttPub.run(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(tls), "--tls", "--insecure", "-t", "u/x", "-m", "m", "-u",
-				"tony", "-P", "secret" }, new ByteArrayInputStream(new byte[0]), new PrintStream(new ByteArrayOutputStream()), new PrintStream(err), n -> null,
-				null), err.toString());
-		err.reset();
-		assertEquals(1, MqttPub.run(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(tls), "--tls", "--insecure", "-t", "u/x", "-m", "m", "-u",
-				"tony", "-P", "wrong" }, new ByteArrayInputStream(new byte[0]), new PrintStream(new ByteArrayOutputStream()), new PrintStream(err), n -> null,
-				null));
-		assertTrue(err.toString().contains("BAD_USER_NAME_OR_PASSWORD"), err.toString());
-		// and no user is not allowed, as the plain server does not allow it
-		err.reset();
-		assertEquals(1, MqttPub.run(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(services.get(1).port()), "-t", "u/x", "-m", "m" },
-				new ByteArrayInputStream(new byte[0]), new PrintStream(new ByteArrayOutputStream()), new PrintStream(err), n -> null, null));
+		assertEquals(0, pub(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(ports.get(0).getPort()), "-t", "m/x", "-m", "hi" }, err), err.toString());
 	}
 
+	/** Without main: a server made in code starts with its start() and does everything that is configured */
 	@Test
-	void aKeyStoreThatCannotBeUsedStopsTheTlsServerFromStarting() throws Exception {
-		set("parley.mqtt.port", "0");
-		set("parley.mqtts.port", "0");
-		set("parley.mqtt.dataStore", temp.resolve("data").toString());
-		set("parley.mqtts.keyStoreName", temp.resolve("not-there.p12").toString());
-		set("parley.mqtts.keyStorePassword", "changeit");
-		List<ServerMain.Service> services = MqttServer.createServices();
-		assertEquals(3, services.size());
-		services.get(0).startAndWait(15000);
-		started.add(services.get(0));
-		services.get(1).startAndWait(15000);
-		started.add(services.get(1));
-		boolean failed = false;
+	void aServerMadeInCodeStartsOnAllItsPorts() throws Exception {
+		Path keys = makeKeyStore();
+		us.bringardner.parley.files.FileSource root = new us.bringardner.parley.files.memory.MemoryFileSourceFactory()
+				.createFileSource("/main-test-" + System.nanoTime());
+		root.mkdirs();
+		MqttServer s = new MqttServer();
 		try {
-			services.get(2).startAndWait(15000);
-			started.add(services.get(2));
-		} catch (IOException | RuntimeException e) {
-			failed = true;
+			s.setPort(0);
+			s.setDataStore(root);
+			s.setAllowAnonymous(true);
+			s.setKeyStoreType("PKCS12");
+			s.setKeyStoreFileName(keys.toString());
+			s.setKeyStorePassword("changeit");
+			s.setListenersSetting("tls,0,127.0.0.1,true");
+			s.startAndWait(15000);
+			List<ListenerInfo> ports = s.getListenerInfo();
+			assertEquals(2, ports.size());
+			ByteArrayOutputStream err = new ByteArrayOutputStream();
+			assertEquals(0, pub(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(ports.get(0).getPort()), "-t", "c/x", "-m", "from code", "-r", "-q", "1" },
+					err), err.toString());
+			assertEquals("from code\n", sub(ports.get(1).getPort(), true, "c/#"));
+		} finally {
+			s.stop(10000, false);
 		}
-		assertTrue(failed, "the TLS server started with a key store that is not there");
 	}
 }
