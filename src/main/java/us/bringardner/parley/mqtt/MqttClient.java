@@ -46,6 +46,7 @@ import us.bringardner.parley.core.setting.SettingType;
 import us.bringardner.parley.core.util.Durations;
 import us.bringardner.parley.mqtt.codec.MqttDecoder;
 import us.bringardner.parley.mqtt.codec.MqttFrameDecoder;
+import us.bringardner.parley.mqtt.packet.AuthPacket;
 import us.bringardner.parley.mqtt.packet.ConnAckPacket;
 import us.bringardner.parley.mqtt.packet.ConnectPacket;
 import us.bringardner.parley.mqtt.packet.ConnectReturnCode;
@@ -71,6 +72,8 @@ import us.bringardner.parley.mqtt.session.OutboundMessage;
 import us.bringardner.parley.net.nio.INioConnection;
 import us.bringardner.parley.net.nio.INioHandler;
 import us.bringardner.parley.net.nio.NioClient;
+import us.bringardner.parley.net.sasl.ISaslClient;
+import us.bringardner.parley.net.sasl.SaslException;
 
 /**
  * An MQTT 3.1.1 client on parley-net's {@link NioClient}.
@@ -166,6 +169,15 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 	private Long reconnectInitialDelay;
 	private Long reconnectMaxDelay;
 	private ConnectPacket.Builder willSource;
+	// enhanced authentication (MQTT 5.0): makes the SASL client for each connection and each re-authentication
+	private volatile java.util.function.Supplier<ISaslClient> saslFactory;
+	// where the broker sent the client for the next connection only (reason code 0x9C), and how many redirects in a row were followed
+	private volatile String redirectHost;
+	private volatile int redirectPort;
+	private int redirects;
+
+	/** The most redirects (MQTT 5.0 reason codes 0x9C and 0x9D) the client follows one after the other */
+	public static final int MAX_REDIRECTS = 5;
 
 	public MqttClient() {
 		setPropertyPrefix(PROPERTY_PREFIX);
@@ -261,8 +273,31 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 			}
 			wantConnected = true;
 			reconnectAttempts = 0;
+			redirects = 0;
 			return startConnection(false).connAck;
 		}
+	}
+
+	/**
+	 * Sets how the client authenticates with MQTT 5.0 enhanced authentication: a SASL mechanism, such as SCRAM-SHA-256
+	 * ({@code ScramMechanism.SHA_256.client(user, password)}). The factory is called for each connection and each
+	 * re-authentication, because a SASL client holds the state of one exchange. null turns it off.
+	 */
+	public void setAuthentication(java.util.function.Supplier<ISaslClient> factory) {
+		saslFactory = factory;
+	}
+
+	/**
+	 * Authenticates again on the open connection (MQTT 5.0, 4.12.1), with the method set by {@link #setAuthentication}.
+	 *
+	 * @return completes when the broker accepts it; fails, and the connection ends, if it does not
+	 */
+	public CompletableFuture<Void> reauthenticate() {
+		Connection c = established();
+		if (c == null) {
+			return failed(new IllegalStateException("The client is not connected"));
+		}
+		return c.reauthenticate();
 	}
 
 	/**
@@ -547,7 +582,14 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 			nio.setConnectTimeout((int) Math.min(Integer.MAX_VALUE, getConnectTimeout()));
 			nio.setHandlerExecutor(handlers);
 			nio.setDecoderFactory(MqttFrameDecoder::new);
-			nio.connect(getHost(), getPort(), c).whenComplete((con, error) -> {
+			String useHost = getHost();
+			int usePort = getPort();
+			if (redirectHost != null) {
+				useHost = redirectHost;
+				usePort = redirectPort;
+				redirectHost = null;
+			}
+			nio.connect(useHost, usePort, c).whenComplete((con, error) -> {
 				if (error != null) {
 					c.lost(error instanceof java.util.concurrent.CompletionException && error.getCause() != null ? error.getCause() : error);
 				}
@@ -612,12 +654,16 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		volatile INioConnection con;
 		volatile boolean accepted;
 		volatile boolean refused;
+		volatile boolean redirected;
 		volatile boolean ended;
 		volatile boolean userClosed;
 		volatile long lastSent = System.currentTimeMillis();
 		volatile long pingSent;
 		volatile Throwable lastError;
 		ScheduledFuture<?> pinger;
+		// the SASL client of the exchange that is running (at connect, or a re-authentication), and the call waiting for a re-authentication
+		volatile ISaslClient sasl;
+		volatile CompletableFuture<Void> reauth;
 		boolean cleanSession;
 		// true if the session ends with the connection: 3.1.1 clean session, or no Session Expiry Interval (or 0) in 5.0
 		boolean ephemeral;
@@ -701,6 +747,15 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 				}
 				Long expiry = props.getSessionExpiryInterval();
 				ephemeral = expiry == null || expiry == 0;
+				java.util.function.Supplier<ISaslClient> factory = saslFactory;
+				if (factory != null) {
+					sasl = factory.get();
+					MqttProperties.Builder pb = props.toBuilder().authenticationMethod(sasl.getName());
+					if (sasl.hasInitialResponse()) {
+						pb.authenticationData(sasl.initialResponse());
+					}
+					props = pb.build();
+				}
 				b.properties(props);
 			}
 			String user = getUserName();
@@ -805,11 +860,17 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 				}
 				break;
 			}
+			case AUTH:
+				authReceived((AuthPacket) p);
+				break;
 			case PINGRESP:
 				pingSent = 0;
 				break;
 			case DISCONNECT: {
-				// MQTT 5.0: the broker says why it is ending the connection
+				// MQTT 5.0: the broker says why it is ending the connection; it may name a server to use instead
+				if (isRedirect(p.getReasonCode()) && p.getProperties().getServerReference() != null) {
+					redirectTo(p.getReasonCode(), p.getProperties().getServerReference());
+				}
 				String text = p.getProperties().getReasonString();
 				MqttException why = new MqttException("The broker disconnected the client", p.getReasonCode(), text);
 				lost(why);
@@ -833,8 +894,78 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 			}
 		}
 
+		private void authReceived(AuthPacket p) throws IOException {
+			ISaslClient s = sasl;
+			if (s == null) {
+				logWarn("The broker sent AUTH but no authentication is running: closing");
+				con.close();
+				return;
+			}
+			try {
+				if (p.getReasonCode() == 0x18) {
+					byte[] data = p.getProperties().getAuthenticationData();
+					byte[] answer = s.evaluateChallenge(data == null ? new byte[0] : data);
+					MqttProperties.Builder b = MqttProperties.builder().authenticationMethod(s.getName());
+					if (answer != null && answer.length > 0) {
+						b.authenticationData(answer);
+					}
+					send(new AuthPacket(0x18, b.build()));
+				} else if (p.getReasonCode() == 0) {
+					// a re-authentication succeeded
+					sasl = null;
+					CompletableFuture<Void> f = reauth;
+					reauth = null;
+					if (f != null) {
+						f.complete(null);
+					}
+				}
+			} catch (SaslException e) {
+				logWarn("The authentication with the broker failed: " + e.getMessage());
+				CompletableFuture<Void> f = reauth;
+				reauth = null;
+				if (f != null) {
+					f.completeExceptionally(new IOException("The authentication failed: " + e.getMessage(), e));
+				}
+				con.close();
+			}
+		}
+
+		/** Sends AUTH to start a re-authentication */
+		CompletableFuture<Void> reauthenticate() {
+			java.util.function.Supplier<ISaslClient> factory = saslFactory;
+			if (factory == null || level < 5) {
+				return failed(new IllegalStateException("The client was not set up for enhanced authentication"));
+			}
+			if (reauth != null) {
+				return failed(new IllegalStateException("A re-authentication is already running"));
+			}
+			try {
+				ISaslClient s = factory.get();
+				sasl = s;
+				CompletableFuture<Void> f = new CompletableFuture<>();
+				reauth = f;
+				MqttProperties.Builder b = MqttProperties.builder().authenticationMethod(s.getName());
+				if (s.hasInitialResponse()) {
+					b.authenticationData(s.initialResponse());
+				}
+				send(new AuthPacket(0x19, b.build()));
+				return f;
+			} catch (IOException e) {
+				reauth = null;
+				return failed(e);
+			}
+		}
+
 		private void connected(ConnAckPacket a) throws IOException {
 			boolean failed = level >= 5 ? a.getReasonCode() != 0 : a.getReturnCode() != ConnectReturnCode.ACCEPTED;
+			if (failed && level >= 5 && isRedirect(a.getReasonCode()) && a.getProperties().getServerReference() != null
+					&& redirectTo(a.getReasonCode(), a.getProperties().getServerReference())) {
+				// the broker sent the client elsewhere: the same connect call completes on the new connection
+				redirected = true;
+				refused = true;
+				con.close();
+				return;
+			}
 			if (failed) {
 				refused = true;
 				IOException why = level >= 5
@@ -857,6 +988,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 			accepted = true;
 			synchronized (lock) {
 				reconnectAttempts = 0;
+				redirects = 0;
 			}
 			boolean resubscribe = automatic && (cleanSession || !present) && !subscriptions.isEmpty();
 			if (resubscribe) {
@@ -966,7 +1098,14 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 				reconnectWanted = !userClosed && !refused && wantConnected && !closed && isReconnect() && (wasAccepted || automatic);
 			}
 			IOException ioe = new IOException(cause == null ? "The connection was closed" : "The connection was lost: " + cause, cause);
-			connAck.completeExceptionally(ioe);
+			if (!redirected) {
+				connAck.completeExceptionally(ioe);
+			}
+			CompletableFuture<Void> waiting = reauth;
+			reauth = null;
+			if (waiting != null) {
+				waiting.completeExceptionally(ioe);
+			}
 			subs.values().forEach(p -> p.future.completeExceptionally(ioe));
 			unsubs.values().forEach(p -> p.future.completeExceptionally(ioe));
 			subs.keySet().forEach(state::releaseId);
@@ -990,6 +1129,74 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 			if (reconnectWanted) {
 				scheduleReconnect();
 			}
+		}
+	}
+
+	private static boolean isRedirect(int reasonCode) {
+		return reasonCode == 0x9C || reasonCode == 0x9D;
+	}
+
+	/**
+	 * The broker named another server (MQTT 5.0, 4.13): the next connection goes there. 0x9D, server moved, is permanent: the client's
+	 * host and port are changed; 0x9C is for the next connection only.
+	 *
+	 * @return true if a new connection was started for it (a connect call that was refused); false if the reference could not be used
+	 * or too many redirects were followed
+	 */
+	private boolean redirectTo(int reasonCode, String reference) {
+		String first = reference.trim().split("\\s+")[0];
+		String h = first;
+		int p = getPort();
+		if (first.startsWith("[")) {
+			int end = first.indexOf(']');
+			if (end > 0) {
+				h = first.substring(1, end);
+				if (first.length() > end + 2 && first.charAt(end + 1) == ':') {
+					p = parsePort(first.substring(end + 2), p);
+				}
+			}
+		} else if (first.indexOf(':') > 0 && first.indexOf(':') == first.lastIndexOf(':')) {
+			h = first.substring(0, first.indexOf(':'));
+			p = parsePort(first.substring(first.indexOf(':') + 1), p);
+		}
+		if (h.isEmpty()) {
+			return false;
+		}
+		synchronized (lock) {
+			if (++redirects > MAX_REDIRECTS || closed || !wantConnected) {
+				logWarn("Not following the redirect to " + reference + " (more than " + MAX_REDIRECTS + " in a row, or the client is closed)");
+				return false;
+			}
+			if (reasonCode == 0x9D) {
+				setHost(h);
+				setPort(p);
+			} else {
+				redirectHost = h;
+				redirectPort = p;
+			}
+			Connection old = current;
+			if (old != null && !old.accepted) {
+				// still connecting: the same connect call completes on the new connection
+				Connection next = startConnection(old.automatic);
+				next.connAck.whenComplete((v, e) -> {
+					if (e != null) {
+						old.connAck.completeExceptionally(e);
+					} else {
+						old.connAck.complete(v);
+					}
+				});
+			}
+			// an accepted connection that is told to go: the connection that ends reconnects, to the new place
+		}
+		return true;
+	}
+
+	private static int parsePort(String text, int fallback) {
+		try {
+			int v = Integer.parseInt(text.trim());
+			return v > 0 && v < 65536 ? v : fallback;
+		} catch (NumberFormatException e) {
+			return fallback;
 		}
 	}
 

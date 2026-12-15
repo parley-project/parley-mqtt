@@ -40,10 +40,9 @@ public class MqttFrameDecoder implements IFrameDecoder {
 	public static final int DEFAULT_MAX_PACKET_SIZE = 1024 * 1024;
 
 	/**
-	 * What decode returns, once, for a packet that is too long: a frame with the reserved packet type 15, which no real
-	 * packet has. The handler then knows the cause and can tell an MQTT 5.0 client (reason code 0x95) before it closes.
+	 * What decode returns, once, for a packet that is too long: a frame whose flags are wrong for its packet type (15, AUTH, has the flags 0), which no real packet has. The handler then knows the cause and can tell an MQTT 5.0 client (reason code 0x95) before it closes.
 	 */
-	public static final byte[] TOO_LARGE_FRAME = { (byte) 0xF0, 0 };
+	public static final byte[] TOO_LARGE_FRAME = { (byte) 0xFF, 0 };
 
 	private final int maxPacketSize;
 	private boolean discarding;

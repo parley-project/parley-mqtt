@@ -39,7 +39,9 @@ public enum MqttPacketType {
 	UNSUBACK(11, 0),
 	PINGREQ(12, 0),
 	PINGRESP(13, 0),
-	DISCONNECT(14, 0);
+	DISCONNECT(14, 0),
+	/** MQTT 5.0 only: the exchange of enhanced authentication (OASIS MQTT 5.0, section 3.15) */
+	AUTH(15, 0);
 
 	private final int code;
 	private final int requiredFlags;
@@ -59,8 +61,8 @@ public enum MqttPacketType {
 		return requiredFlags;
 	}
 
-	/** @return the type with that number, or null for 0 and 15, which are reserved, and anything else */
+	/** @return the type with that number, or null for 0, which is reserved, and anything else (15 is AUTH, MQTT 5.0 only) */
 	public static MqttPacketType forCode(int code) {
-		return code >= 1 && code <= 14 ? values()[code - 1] : null;
+		return code >= 1 && code <= 15 ? values()[code - 1] : null;
 	}
 }

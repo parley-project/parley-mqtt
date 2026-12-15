@@ -32,6 +32,7 @@ import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
+import us.bringardner.parley.mqtt.packet.AuthPacket;
 import us.bringardner.parley.mqtt.packet.ConnAckPacket;
 import us.bringardner.parley.mqtt.packet.ConnectPacket;
 import us.bringardner.parley.mqtt.packet.DisconnectPacket;
@@ -277,6 +278,23 @@ class Mqtt5CodecTest {
 				new UnsubscribePacket(5, List.of("a", "b/+"), MqttProperties.builder().userProperty("p", "q").build()));
 		assertEquals(List.of("a", "b/+"), u.getTopicFilters());
 		assertEquals(1, u.getProperties().getUserProperties().size());
+	}
+
+	@Test
+	void authCarriesAReasonAndTheMethodAndData() throws Exception {
+		assertEquals(2, enc.encode(new AuthPacket(0, MqttProperties.EMPTY)).remaining(), "success with nothing else is the short form");
+		AuthPacket a = (AuthPacket) roundTrip(new AuthPacket(0x18, MqttProperties.builder().authenticationMethod("SCRAM-SHA-256")
+				.authenticationData(new byte[] { 1, 2, 3 }).build()));
+		assertEquals(0x18, a.getReasonCode());
+		assertEquals("SCRAM-SHA-256", a.getProperties().getAuthenticationMethod());
+		assertEquals(3, a.getProperties().getAuthenticationData().length);
+		assertEquals(MqttPacketType.AUTH, a.getType());
+		assertEquals(0, ((AuthPacket) roundTrip(new AuthPacket(0, MqttProperties.EMPTY))).getReasonCode());
+		assertEquals(0x19, ((AuthPacket) roundTrip(new AuthPacket(0x19, MqttProperties.EMPTY))).getReasonCode());
+		assertThrows(IllegalArgumentException.class, () -> new AuthPacket(0x80, MqttProperties.EMPTY));
+		// 3.1.1 has no AUTH
+		assertThrows(MqttProtocolException.class, () -> new MqttDecoder().decode(java.nio.ByteBuffer.wrap(new byte[] { (byte) 0xF0, 0 })));
+		assertThrows(IllegalArgumentException.class, () -> new MqttEncoder().encode(new AuthPacket(0, MqttProperties.EMPTY)));
 	}
 
 	@Test

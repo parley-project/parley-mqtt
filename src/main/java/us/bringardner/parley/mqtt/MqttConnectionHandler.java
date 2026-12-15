@@ -48,6 +48,11 @@ import us.bringardner.parley.mqtt.packet.UnsubscribePacket;
 import us.bringardner.parley.mqtt.packet.PubRelPacket;
 import us.bringardner.parley.mqtt.session.ClientSession;
 import us.bringardner.parley.net.nio.INioConnection;
+import us.bringardner.parley.net.sasl.ISaslMechanism;
+import us.bringardner.parley.net.sasl.ISaslServer;
+import us.bringardner.parley.net.sasl.SaslStep;
+import us.bringardner.parley.net.sasl.ServerSaslAuthenticator;
+import us.bringardner.parley.mqtt.packet.AuthPacket;
 import us.bringardner.parley.net.nio.INioHandler;
 
 /**
@@ -66,6 +71,17 @@ public class MqttConnectionHandler implements INioHandler {
 	// MQTT 5.0 topic aliases the client has set on this connection
 	private final java.util.Map<Integer, String> aliases = new java.util.HashMap<>();
 	private ClientSession session;
+	// enhanced authentication (MQTT 5.0): the CONNECT that waits for the exchange, and the exchange
+	private ConnectPacket pendingConnect;
+	private String pendingClientId;
+	private boolean pendingAssigned;
+	private ServerSaslAuthenticator saslAuth;
+	private ISaslServer sasl;
+	private int saslRounds;
+	// the Authentication Method the client connected with, and whether it is re-authenticating now
+	private String enhancedMethod;
+	private boolean reauthenticating;
+	private String authUser;
 	private long keepAliveMillis;
 	private boolean refused;
 
@@ -83,7 +99,7 @@ public class MqttConnectionHandler implements INioHandler {
 
 	@Override
 	public void onMessage(INioConnection connection, ByteBuffer frame) throws Exception {
-		if (frame.remaining() == MqttFrameDecoder.TOO_LARGE_FRAME.length && (frame.get(frame.position()) & 0xff) == 0xF0) {
+		if (frame.remaining() == MqttFrameDecoder.TOO_LARGE_FRAME.length && (frame.get(frame.position()) & 0xff) == 0xFF) {
 			if (session != null && version >= 5) {
 				server.logWarn(session + " sent a packet over " + server.getMaxPacketSize() + " bytes");
 				server.getBroker().disconnect(session, ReasonCode.PACKET_TOO_LARGE.getCode());
@@ -103,6 +119,10 @@ public class MqttConnectionHandler implements INioHandler {
 				return;
 			}
 			throw e;
+		}
+		if (session == null && pendingConnect != null) {
+			continueEnhanced(connection, p);
+			return;
 		}
 		if (session == null) {
 			if (!(p instanceof ConnectPacket)) {
@@ -173,6 +193,9 @@ public class MqttConnectionHandler implements INioHandler {
 		case PINGREQ:
 			reply(connection, new PingRespPacket());
 			break;
+		case AUTH:
+			reauthenticate(connection, (AuthPacket) p);
+			break;
 		case DISCONNECT:
 			if (version >= 5 && p.getProperties().getSessionExpiryInterval() != null) {
 				long wanted = p.getProperties().getSessionExpiryInterval();
@@ -215,10 +238,35 @@ public class MqttConnectionHandler implements INioHandler {
 			clientId = "parley-mqtt-" + UUID.randomUUID().toString().replace("-", "");
 			assigned = true;
 		}
+		if (five && c.getProperties().getAuthenticationMethod() != null) {
+			startEnhanced(connection, c, clientId, assigned);
+			return;
+		}
 		ConnectReturnCode denied = authenticate(connection, c);
 		if (denied != null) {
 			refuse(connection, denied);
 			return;
+		}
+		authUser = c.getUserName();
+		finishConnect(connection, c, clientId, assigned, null);
+	}
+
+	/**
+	 * The client is authenticated: sends it elsewhere if the redirector says so, else makes its session and answers CONNACK
+	 *
+	 * @param method the Authentication Method the client connected with, or null
+	 */
+	private void finishConnect(INioConnection connection, ConnectPacket c, String clientId, boolean assigned, String method) throws IOException {
+		int level = c.getProtocolLevel();
+		boolean five = level == 5;
+		MqttRedirector redirector = server.getRedirector();
+		if (five && redirector != null) {
+			MqttRedirector.Redirect r = redirector.redirect(clientId, authUser);
+			if (r != null) {
+				refuse5(connection, (r.isPermanent() ? ReasonCode.SERVER_MOVED : ReasonCode.USE_ANOTHER_SERVER).getCode(),
+						MqttProperties.builder().serverReference(r.getServerReference()).build());
+				return;
+			}
 		}
 		MqttBroker broker = server.getBroker();
 		// MQTT 5.0: Clean Start discards the old session; the session lasts past the connection if it has a Session Expiry Interval
@@ -269,6 +317,13 @@ public class MqttConnectionHandler implements INioHandler {
 		}
 		if (five) {
 			MqttProperties.Builder pb = MqttProperties.builder();
+			if (method != null) {
+				enhancedMethod = method;
+				pb.authenticationMethod(method);
+			}
+			if (Boolean.TRUE.equals(c.getProperties().getRequestResponseInformation()) && !server.getResponseInformation().isEmpty()) {
+				pb.responseInformation(server.getResponseInformation());
+			}
 			if (assigned) {
 				pb.assignedClientIdentifier(clientId);
 			}
@@ -324,6 +379,149 @@ public class MqttConnectionHandler implements INioHandler {
 			if (raw != null) {
 				Arrays.fill(raw, (byte) 0);
 			}
+		}
+	}
+
+	/** Refuses a MQTT 5.0 client with a reason code (and properties), then closes after CONNACK is written */
+	private void refuse5(INioConnection connection, int reasonCode, MqttProperties properties) throws IOException {
+		refused = true;
+		pendingConnect = null;
+		connection.write(ByteBuffer.wrap(MqttBroker.bytes(new ConnAckPacket(false, reasonCode, properties), 5)));
+		connection.closeAfterFlush();
+	}
+
+	// ------------------------------------------------------------------ enhanced authentication
+
+	private void startEnhanced(INioConnection connection, ConnectPacket c, String clientId, boolean assigned) throws IOException {
+		String method = c.getProperties().getAuthenticationMethod();
+		// AUTH is a MQTT 5.0 packet: from here on the packets are read as such
+		decoder = new MqttDecoder(5);
+		ServerSaslAuthenticator auth = new ServerSaslAuthenticator(server, connection);
+		ISaslMechanism mechanism = server.getSaslMechanisms().find(method);
+		try {
+			if (mechanism == null || !server.getSaslMechanisms().offered(auth, connection.isSecure()).contains(mechanism.getName())) {
+				refuse5(connection, ReasonCode.BAD_AUTHENTICATION_METHOD.getCode(), MqttProperties.EMPTY);
+				return;
+			}
+		} catch (IllegalStateException e) {
+			// no user registry is set up
+			server.logError("A client asked for " + method + " but the server can't check logins: " + e.getMessage());
+			refuse5(connection, ReasonCode.UNSPECIFIED_ERROR.getCode(), MqttProperties.EMPTY);
+			return;
+		}
+		pendingConnect = c;
+		pendingClientId = clientId;
+		pendingAssigned = assigned;
+		enhancedMethod = mechanism.getName();
+		saslAuth = auth;
+		sasl = mechanism.newServer(auth);
+		saslRounds = 0;
+		advance(connection, sasl.start(c.getProperties().getAuthenticationData()));
+	}
+
+	/** A packet from a client whose CONNECT waits for the exchange: only AUTH with the same method continues it */
+	private void continueEnhanced(INioConnection connection, MqttPacket p) throws IOException {
+		if (!(p instanceof AuthPacket) || p.getReasonCode() != ReasonCode.CONTINUE_AUTHENTICATION.getCode() || !methodMatches(p)) {
+			refuse5(connection, ReasonCode.PROTOCOL_ERROR.getCode(), MqttProperties.EMPTY);
+			return;
+		}
+		byte[] data = p.getProperties().getAuthenticationData();
+		advance(connection, sasl.respond(data == null ? new byte[0] : data));
+	}
+
+	private boolean methodMatches(MqttPacket p) {
+		String m = p.getProperties().getAuthenticationMethod();
+		return m != null && m.equalsIgnoreCase(enhancedMethod);
+	}
+
+	/** An AUTH packet from a connected client: re-authentication (MQTT 5.0, 4.12.1) */
+	private void reauthenticate(INioConnection connection, AuthPacket p) throws IOException {
+		String used = enhancedMethod;
+		if (used == null || !methodMatches(p)) {
+			disconnect(ReasonCode.PROTOCOL_ERROR, "AUTH needs the Authentication Method the client connected with");
+			return;
+		}
+		byte[] data = p.getProperties().getAuthenticationData();
+		if (p.getReasonCode() == ReasonCode.RE_AUTHENTICATE.getCode()) {
+			ISaslMechanism mechanism = server.getSaslMechanisms().find(used);
+			if (mechanism == null) {
+				disconnect(ReasonCode.BAD_AUTHENTICATION_METHOD, "The method " + used + " is not offered any more");
+				return;
+			}
+			saslAuth = new ServerSaslAuthenticator(server, connection);
+			sasl = mechanism.newServer(saslAuth);
+			saslRounds = 0;
+			reauthenticating = true;
+			advance(connection, sasl.start(data));
+		} else if (p.getReasonCode() == ReasonCode.CONTINUE_AUTHENTICATION.getCode() && reauthenticating && sasl != null) {
+			advance(connection, sasl.respond(data == null ? new byte[0] : data));
+		} else {
+			disconnect(ReasonCode.PROTOCOL_ERROR, "AUTH with reason 0x" + Integer.toHexString(p.getReasonCode()) + " does not fit the exchange");
+		}
+	}
+
+	private void sendAuth(INioConnection connection, int reasonCode, byte[] data) throws IOException {
+		MqttProperties.Builder b = MqttProperties.builder().authenticationMethod(enhancedMethod);
+		if (data != null && data.length > 0) {
+			b.authenticationData(data);
+		}
+		connection.write(ByteBuffer.wrap(MqttBroker.bytes(new AuthPacket(reasonCode, b.build()), 5)));
+	}
+
+	/** Takes the next step of the exchange: a challenge goes to the client, an end finishes the connect or the re-authentication */
+	private void advance(INioConnection connection, SaslStep step) throws IOException {
+		switch (step.getKind()) {
+		case CHALLENGE:
+			if (++saslRounds > us.bringardner.parley.net.sasl.SaslServerDriver.MAX_ROUNDS) {
+				failExchange(connection, ReasonCode.NOT_AUTHORIZED);
+				return;
+			}
+			sendAuth(connection, ReasonCode.CONTINUE_AUTHENTICATION.getCode(), step.getData());
+			return;
+		case SUCCESS: {
+			AuthenticationResult r = saslAuth.getResult();
+			if (r == null) {
+				// SCRAM proved the user without a password check
+				r = saslAuth.verified(step.getUser());
+			}
+			if (r.getStatus() != AuthenticationResult.Status.AUTHENTICATED) {
+				failExchange(connection, r.getStatus() == AuthenticationResult.Status.UNAVAILABLE ? ReasonCode.UNSPECIFIED_ERROR : ReasonCode.NOT_AUTHORIZED);
+				return;
+			}
+			sasl = null;
+			saslAuth = null;
+			authUser = step.getUser();
+			if (reauthenticating) {
+				reauthenticating = false;
+				sendAuth(connection, ReasonCode.SUCCESS.getCode(), null);
+			} else {
+				ConnectPacket c = pendingConnect;
+				pendingConnect = null;
+				finishConnect(connection, c, pendingClientId, pendingAssigned, enhancedMethod);
+			}
+			return;
+		}
+		default:
+			if (saslAuth.getResult() == null) {
+				if (saslAuth.isUnavailable()) {
+					failExchange(connection, ReasonCode.UNSPECIFIED_ERROR);
+					return;
+				}
+				// a wrong SCRAM proof or an unknown user: counted as a refused login
+				connection.refuseLogin(enhancedMethod + " failed: " + step.getReason());
+			}
+			failExchange(connection, ReasonCode.NOT_AUTHORIZED);
+		}
+	}
+
+	private void failExchange(INioConnection connection, ReasonCode code) throws IOException {
+		sasl = null;
+		saslAuth = null;
+		reauthenticating = false;
+		if (session == null) {
+			refuse5(connection, code.getCode(), MqttProperties.EMPTY);
+		} else {
+			disconnect(code, "Authentication failed");
 		}
 	}
 

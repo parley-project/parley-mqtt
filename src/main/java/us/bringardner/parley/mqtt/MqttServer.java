@@ -31,6 +31,7 @@ import us.bringardner.parley.core.setting.SettingType;
 import us.bringardner.parley.core.util.Durations;
 import us.bringardner.parley.files.FileSource;
 import us.bringardner.parley.mqtt.codec.MqttFrameDecoder;
+import us.bringardner.parley.net.sasl.SaslMechanisms;
 import us.bringardner.parley.net.nio.NioServer;
 
 /**
@@ -91,6 +92,10 @@ public class MqttServer extends NioServer {
 	public static final int DEFAULT_MAX_OFFLINE_SESSIONS = MqttBrokerOptions.DEFAULT_MAX_OFFLINE_SESSIONS;
 	/** Setting: how often expired sessions are looked for */
 	/** The most topic aliases a client may use for what it publishes (MQTT 5.0); 0 turns them off */
+	/** The text MQTT 5.0 clients that ask for it get as Response Information, the base of a topic for request/response messaging; empty: none */
+	public static final String PROPERTY_RESPONSE_INFORMATION = "responseInformation";
+	public static final String DEFAULT_RESPONSE_INFORMATION = "";
+
 	public static final String PROPERTY_TOPIC_ALIAS_MAXIMUM = "topicAliasMaximum";
 	public static final int DEFAULT_TOPIC_ALIAS_MAXIMUM = 10;
 
@@ -120,6 +125,9 @@ public class MqttServer extends NioServer {
 	private Long sweepInterval;
 	private String protocolVersions;
 	private Integer topicAliasMaximum;
+	private String responseInformation;
+	private volatile MqttRedirector redirector;
+	private volatile SaslMechanisms saslMechanisms;
 
 	/** A server that makes its own broker from the dataStore setting */
 	public MqttServer() {
@@ -266,6 +274,47 @@ public class MqttServer extends NioServer {
 
 	public void setMaxOfflineSessions(int v) {
 		maxOfflineSessions = v;
+	}
+
+	/** @return the Response Information sent to a MQTT 5.0 client that asks for it; empty if none is sent */
+	public String getResponseInformation() {
+		String v = responseInformation;
+		return v != null ? v : getProperty(propertyName(PROPERTY_RESPONSE_INFORMATION), DEFAULT_RESPONSE_INFORMATION);
+	}
+
+	public void setResponseInformation(String v) {
+		responseInformation = v == null ? "" : v.trim();
+	}
+
+	/** @return who decides that a client is sent to another server, or null: every client is served here */
+	public MqttRedirector getRedirector() {
+		return redirector;
+	}
+
+	public void setRedirector(MqttRedirector v) {
+		redirector = v;
+	}
+
+	/**
+	 * @return the SASL mechanisms a MQTT 5.0 client may name as its Authentication Method: SCRAM-SHA-256, SCRAM-SHA-1, PLAIN and
+	 * LOGIN (the last two only over TLS) unless {@link #setSaslMechanisms} set others
+	 */
+	public SaslMechanisms getSaslMechanisms() {
+		SaslMechanisms m = saslMechanisms;
+		if (m == null) {
+			synchronized (this) {
+				m = saslMechanisms;
+				if (m == null) {
+					m = SaslMechanisms.standard();
+					saslMechanisms = m;
+				}
+			}
+		}
+		return m;
+	}
+
+	public void setSaslMechanisms(SaslMechanisms v) {
+		saslMechanisms = v;
 	}
 
 	/** @return the most topic aliases (0 to 65535) a MQTT 5.0 client may use; 0 if they are off */
@@ -515,6 +564,14 @@ public class MqttServer extends NioServer {
 				.allowed("both", "3.1.1", "5.0")
 				.setter(value -> setProtocolVersions(value))
 				.getter(this::getProtocolVersions)
+				.build());
+		ret.add(SettingDescriptor.builder(PROPERTY_RESPONSE_INFORMATION, SettingType.TEXT)
+				.label("Response information")
+				.description("MQTT 5.0 clients that ask for it are told this text in CONNACK, to use as the base of a topic for request/response messaging. Empty: nothing is sent.")
+				.defaultValue(DEFAULT_RESPONSE_INFORMATION)
+				.advanced(true)
+				.setter(value -> setResponseInformation(value))
+				.getter(this::getResponseInformation)
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_TOPIC_ALIAS_MAXIMUM, SettingType.WHOLE_NUMBER)
 				.label("Most topic aliases per client")

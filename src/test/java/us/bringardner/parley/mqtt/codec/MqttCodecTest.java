@@ -319,11 +319,12 @@ class MqttCodecTest {
 
 	@Test
 	void packetTypes() {
-		assertEquals(14, MqttPacketType.values().length);
+		assertEquals(15, MqttPacketType.values().length);
 		for (MqttPacketType t : MqttPacketType.values()) {
 			assertEquals(t, MqttPacketType.forCode(t.getCode()));
 		}
 		assertNull(MqttPacketType.forCode(0));
-		assertNull(MqttPacketType.forCode(15));
+		assertEquals(MqttPacketType.AUTH, MqttPacketType.forCode(15));
+		assertNull(MqttPacketType.forCode(16));
 	}
 }

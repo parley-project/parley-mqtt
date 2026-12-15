@@ -173,6 +173,17 @@ public class MqttEncoder {
 				}
 			}
 			break;
+		case AUTH:
+			if (!v5()) {
+				throw new IllegalArgumentException("AUTH is a MQTT 5.0 packet");
+			}
+			if (packet.getReasonCode() != 0 || !packet.getProperties().isEmpty()) {
+				body.write(packet.getReasonCode());
+				if (!packet.getProperties().isEmpty()) {
+					PropertyCodec.encode(body, packet.getProperties(), PropertyScope.AUTH);
+				}
+			}
+			break;
 		case PINGREQ:
 		case PINGRESP:
 			break;

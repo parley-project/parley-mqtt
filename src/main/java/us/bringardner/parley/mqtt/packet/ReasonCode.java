@@ -31,14 +31,14 @@ import static us.bringardner.parley.mqtt.packet.MqttPacketType.*;
  */
 public enum ReasonCode {
 
-	SUCCESS(0x00, CONNACK, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK, UNSUBACK, DISCONNECT),
+	SUCCESS(0x00, CONNACK, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK, UNSUBACK, DISCONNECT, AUTH),
 	GRANTED_QOS_1(0x01, SUBACK),
 	GRANTED_QOS_2(0x02, SUBACK),
 	DISCONNECT_WITH_WILL_MESSAGE(0x04, DISCONNECT),
 	NO_MATCHING_SUBSCRIBERS(0x10, PUBACK, PUBREC),
 	NO_SUBSCRIPTION_EXISTED(0x11, UNSUBACK),
-	CONTINUE_AUTHENTICATION(0x18),
-	RE_AUTHENTICATE(0x19),
+	CONTINUE_AUTHENTICATION(0x18, AUTH),
+	RE_AUTHENTICATE(0x19, AUTH),
 	UNSPECIFIED_ERROR(0x80, CONNACK, PUBACK, PUBREC, SUBACK, UNSUBACK, DISCONNECT),
 	MALFORMED_PACKET(0x81, CONNACK, DISCONNECT),
 	PROTOCOL_ERROR(0x82, CONNACK, DISCONNECT),
@@ -92,7 +92,7 @@ public enum ReasonCode {
 		return code >= 0x80;
 	}
 
-	/** @return true if the code may appear in a packet of this type (AUTH is not a packet type yet and has its own codes) */
+	/** @return true if the code may appear in a packet of this type */
 	public boolean isAllowedIn(MqttPacketType type) {
 		return packets.contains(type);
 	}

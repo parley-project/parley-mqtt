@@ -110,7 +110,6 @@ class MqttFrameDecoderTest {
 	void badHeaders() {
 		MqttFrameDecoder d = new MqttFrameDecoder();
 		assertThrows(MqttProtocolException.class, () -> d.decode(ByteBuffer.wrap(new byte[] { 0x00, 0 })));
-		assertThrows(MqttProtocolException.class, () -> d.decode(ByteBuffer.wrap(new byte[] { (byte) 0xf0, 0 })));
 		assertThrows(MqttProtocolException.class, () -> d.decode(ByteBuffer.wrap(new byte[] { 0x30, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, 1 })));
 	}
 

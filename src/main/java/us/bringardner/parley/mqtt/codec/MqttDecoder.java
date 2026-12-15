@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
+import us.bringardner.parley.mqtt.packet.AuthPacket;
 import us.bringardner.parley.mqtt.packet.ConnAckPacket;
 import us.bringardner.parley.mqtt.packet.ConnectPacket;
 import us.bringardner.parley.mqtt.packet.ConnectReturnCode;
@@ -144,6 +145,11 @@ public class MqttDecoder {
 			return new PingRespPacket();
 		case DISCONNECT:
 			return decodeDisconnect(body);
+		case AUTH:
+			if (!v5()) {
+				throw new MqttProtocolException("AUTH is a MQTT 5.0 packet");
+			}
+			return decodeAuth(body);
 		default:
 			throw new MqttProtocolException("Unknown packet type " + type);
 		}
@@ -316,6 +322,18 @@ public class MqttDecoder {
 			codes.add(in.get() & 0xff);
 		}
 		return new UnsubAckPacket(id, codes, props);
+	}
+
+	private MqttPacket decodeAuth(ByteBuffer in) throws MqttProtocolException {
+		if (!in.hasRemaining()) {
+			return new AuthPacket(0, MqttProperties.EMPTY);
+		}
+		int reason = Wire.readByte(in, "the reason code");
+		if (!ReasonCode.isAllowed(reason, MqttPacketType.AUTH)) {
+			throw new MqttProtocolException("The AUTH reason code 0x" + Integer.toHexString(reason) + " is not allowed");
+		}
+		MqttProperties props = in.hasRemaining() ? PropertyCodec.decode(in, PropertyScope.AUTH) : MqttProperties.EMPTY;
+		return new AuthPacket(reason, props);
 	}
 
 	private MqttPacket decodeDisconnect(ByteBuffer in) throws MqttProtocolException {
