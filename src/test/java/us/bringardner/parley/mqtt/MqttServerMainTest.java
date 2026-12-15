@@ -268,6 +268,17 @@ class MqttServerMainTest {
 		}
 	}
 
+	/** A start with no settings but the data store refuses anonymous clients */
+	@Test
+	void aDefaultStartRefusesAnonymousClients() throws Exception {
+		set("parley.mqtt.port", "0");
+		set("parley.mqtt.dataStore", temp.resolve("data").toString());
+		List<ServerMain.Service> services = MqttServer.createServices();
+		startAll(services);
+		ByteArrayOutputStream err = new ByteArrayOutputStream();
+		assertEquals(1, pub(new String[] { "-h", "127.0.0.1", "-p", String.valueOf(services.get(0).port()), "-t", "m/x", "-m", "hi" }, err));
+	}
+
 	@Test
 	void aMissingDataStoreIsRefused() throws Exception {
 		set("parley.mqtt.port", "0");
