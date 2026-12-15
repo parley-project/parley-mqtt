@@ -522,6 +522,34 @@ class MqttStoreTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "memory", "local" })
+	void subscriptionOptionsAndIdentifiersSurviveARestartAndACompaction(String kind) throws Exception {
+		FileSource root = newRoot(kind);
+		MqttStore s = openStore(root, false);
+		s.createSession("o", false);
+		s.addSubscription("o", "plain/#", 1);
+		StoredSubscription full = new StoredSubscription(2, true, true, 2, 268435455);
+		s.addSubscription("o", "opts/+", full);
+		s.addSubscription("o", "$share/grp/work/#", new StoredSubscription(1, false, false, 0, 7));
+		for (int i = 0; i < 300; i++) {
+			StoredMessage m = s.putMessage("t", 1, false, bytes(4, 1));
+			s.queue("o", m.getId(), 1);
+			s.endPublish(m.getId());
+			s.release("o", m.getId());
+		}
+		MqttStore again = reopen(s, root);
+		StoredSession ss = again.loadSession("o");
+		assertEquals(StoredSubscription.of(1), ss.getSubscriptionDetails().get("plain/#"));
+		assertEquals(full, ss.getSubscriptionDetails().get("opts/+"));
+		assertEquals(7, ss.getSubscriptionDetails().get("$share/grp/work/#").getIdentifier());
+		assertEquals(Integer.valueOf(2), ss.getSubscriptions().get("opts/+"));
+		assertEquals(Arrays.asList("plain/#", "opts/+", "$share/grp/work/#"), new ArrayList<>(ss.getSubscriptionDetails().keySet()));
+		// subscribing again replaces the options
+		again.addSubscription("o", "opts/+", 0);
+		assertEquals(StoredSubscription.of(0), again.loadSession("o").getSubscriptionDetails().get("opts/+"));
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "memory", "local" })
 	void aBusyLogIsCompacted(String kind) throws Exception {
 		FileSource root = newRoot(kind);
 		MqttStore s = openStore(root, false);

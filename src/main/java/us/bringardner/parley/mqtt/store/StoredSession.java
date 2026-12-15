@@ -35,7 +35,7 @@ public class StoredSession {
 	private long sessionExpiry = -1;
 	private long willMessageId;
 	private long willFireAt;
-	private final Map<String, Integer> subscriptions = new LinkedHashMap<>();
+	private final Map<String, StoredSubscription> subscriptions = new LinkedHashMap<>();
 	private final Map<Long, QueuedReference> queue = new LinkedHashMap<>();
 	private final Map<Integer, Long> inbound = new LinkedHashMap<>();
 
@@ -83,6 +83,15 @@ public class StoredSession {
 
 	/** @return topic filter to the QoS granted, in the order added; not modifiable */
 	public Map<String, Integer> getSubscriptions() {
+		Map<String, Integer> ret = new LinkedHashMap<>();
+		for (Map.Entry<String, StoredSubscription> e : subscriptions.entrySet()) {
+			ret.put(e.getKey(), e.getValue().getQos());
+		}
+		return Collections.unmodifiableMap(ret);
+	}
+
+	/** @return topic filter to the subscription with its options, in the order added; not modifiable */
+	public Map<String, StoredSubscription> getSubscriptionDetails() {
 		return Collections.unmodifiableMap(subscriptions);
 	}
 
@@ -107,7 +116,7 @@ public class StoredSession {
 		disconnectedAt = v;
 	}
 
-	Map<String, Integer> subs() {
+	Map<String, StoredSubscription> subs() {
 		return subscriptions;
 	}
 

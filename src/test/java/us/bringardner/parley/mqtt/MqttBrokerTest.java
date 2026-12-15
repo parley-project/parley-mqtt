@@ -43,6 +43,7 @@ import us.bringardner.parley.mqtt.packet.PubRecPacket;
 import us.bringardner.parley.mqtt.packet.PublishPacket;
 import us.bringardner.parley.mqtt.packet.Subscription;
 import us.bringardner.parley.mqtt.session.ClientSession;
+import us.bringardner.parley.mqtt.session.TopicTree;
 
 /**
  * The broker without sockets: each client is a link that keeps what it is sent.
@@ -266,6 +267,26 @@ class MqttBrokerTest {
 		b.publish(p, publish(0, 0, "u", "m"));
 		assertEquals(1, l.sent.size());
 		assertEquals(1, b.getStore().loadSession("s").getSubscriptions().size());
+	}
+
+	@Test
+	void reopenKeepsSubscriptionOptionsIdentifiersAndSharedGroups() throws Exception {
+		FileSource root = newRoot();
+		MqttBroker b = open(root);
+		ClientSession a = new ClientSession("a", false, false, 5, new FakeLink(), 1000);
+		ClientSession w = new ClientSession("w", false, false, 5, new FakeLink(), 1000);
+		b.connect(a);
+		b.connect(w);
+		b.subscribe(a, List.of(new Subscription("o/#", 1, true, true, 0)), 21, null);
+		b.subscribe(w, List.of(new Subscription("$share/g/job/#", 1)), 0, null);
+		b.close();
+		brokers.remove(b);
+		MqttBroker again = open(root);
+		TopicTree.Matched m = again.getTopicTree().matchFor("o/x", null, null).get("a");
+		assertEquals(java.util.List.of(21), m.getIdentifiers());
+		assertTrue(m.isRetainAsPublished());
+		assertTrue(again.getTopicTree().matchFor("o/x", "a", null).isEmpty(), "no-local");
+		assertTrue(again.getTopicTree().matchFor("job/1", null, (members, turn) -> members.get(0)).containsKey("w"));
 	}
 
 	@Test

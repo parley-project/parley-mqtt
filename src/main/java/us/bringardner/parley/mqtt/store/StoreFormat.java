@@ -54,6 +54,8 @@ class StoreFormat {
 	static final int REC_CREATED = 1;
 	static final int REC_SUB_ADDED = 2;
 	static final int REC_SUB_REMOVED = 3;
+	/** A subscription with its MQTT 5.0 options: filter, QoS, option bits, identifier (4 bytes) */
+	static final int REC_SUB_ADDED2 = 13;
 	static final int REC_QUEUED = 4;
 	static final int REC_UPDATED = 5;
 	/** In the QoS byte of a queued record: the message is sent with the retain flag set */

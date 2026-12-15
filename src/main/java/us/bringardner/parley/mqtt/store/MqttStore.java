@@ -81,6 +81,8 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 		public int missingMessages;
 		/** Client ID to the topic filters and QoS of its session, for every session read; the server builds its topic tree from this */
 		public final Map<String, Map<String, Integer>> subscriptions = new LinkedHashMap<>();
+		/** The same subscriptions with their options and identifiers */
+		public final Map<String, Map<String, StoredSubscription>> subscriptionDetails = new LinkedHashMap<>();
 		/** Client IDs of sessions made with clean session set: they end when the client disconnects, so a broker that starts finds them left over from a crash */
 		public final Set<String> cleanSessions = new HashSet<>();
 		/** Client ID to the wall-clock time the client disconnected, for every session read; 0 for a client that was connected when the broker stopped */
@@ -297,6 +299,7 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 					}
 					if (!p.session.getSubscriptions().isEmpty()) {
 						r.subscriptions.put(p.session.getClientId(), new LinkedHashMap<>(p.session.getSubscriptions()));
+						r.subscriptionDetails.put(p.session.getClientId(), new LinkedHashMap<>(p.session.getSubscriptionDetails()));
 					}
 					for (QueuedReference q : p.session.getQueue().values()) {
 						ref(q.getMessageId());
@@ -557,13 +560,30 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 	}
 
 	public void addSubscription(String clientId, String topicFilter, int qos) throws IOException {
-		MqttText.requireTopicFilter(topicFilter);
+		addSubscription(clientId, topicFilter, StoredSubscription.of(qos));
+	}
+
+	/** Adds a subscription with its options; a subscription with the default options uses the plain record */
+	public void addSubscription(String clientId, String topicFilter, StoredSubscription sub) throws IOException {
+		MqttText.requireTopicFilter(topicFilter.startsWith("$share/") ? topicFilter.substring(topicFilter.indexOf('/', 7) + 1) : topicFilter);
+		synchronized (lockFor(clientId)) {
+			append(clientId, sub.isPlain() ? StoreFormat.REC_SUB_ADDED : StoreFormat.REC_SUB_ADDED2, subscriptionRecord(topicFilter, sub), 1);
+		}
+	}
+
+	private static byte[] subscriptionRecord(String topicFilter, StoredSubscription sub) {
 		ByteArrayOutputStream b = new ByteArrayOutputStream();
 		StoreFormat.putString(b, topicFilter);
-		b.write(qos);
-		synchronized (lockFor(clientId)) {
-			append(clientId, StoreFormat.REC_SUB_ADDED, b.toByteArray(), 1);
+		b.write(sub.getQos());
+		if (!sub.isPlain()) {
+			b.write((sub.isNoLocal() ? 1 : 0) | (sub.isRetainAsPublished() ? 2 : 0) | (sub.getRetainHandling() << 2));
+			int id = sub.getIdentifier();
+			b.write(id >>> 24);
+			b.write(id >>> 16);
+			b.write(id >>> 8);
+			b.write(id);
 		}
+		return b.toByteArray();
 	}
 
 	public void removeSubscription(String clientId, String topicFilter) throws IOException {
@@ -805,7 +825,15 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 			break;
 		case StoreFormat.REC_SUB_ADDED: {
 			String filter = StoreFormat.getString(b);
-			s.subs().put(filter, b.get() & 0xff);
+			s.subs().put(filter, StoredSubscription.of(b.get() & 0xff));
+			break;
+		}
+		case StoreFormat.REC_SUB_ADDED2: {
+			String filter = StoreFormat.getString(b);
+			int qos = b.get() & 0xff;
+			int bits = b.get() & 0xff;
+			int id = b.getInt();
+			s.subs().put(filter, new StoredSubscription(qos, (bits & 1) != 0, (bits & 2) != 0, (bits >> 2) & 3, id));
 			break;
 		}
 		case StoreFormat.REC_SUB_REMOVED:
@@ -882,11 +910,9 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 			StoreFormat.putLong(b, s.getWillFireAt());
 			recs.add(StoreFormat.record(StoreFormat.REC_WILL_SET, b.toByteArray()));
 		}
-		for (Map.Entry<String, Integer> e : s.getSubscriptions().entrySet()) {
-			b = new ByteArrayOutputStream();
-			StoreFormat.putString(b, e.getKey());
-			b.write(e.getValue());
-			recs.add(StoreFormat.record(StoreFormat.REC_SUB_ADDED, b.toByteArray()));
+		for (Map.Entry<String, StoredSubscription> e : s.getSubscriptionDetails().entrySet()) {
+			recs.add(StoreFormat.record(e.getValue().isPlain() ? StoreFormat.REC_SUB_ADDED : StoreFormat.REC_SUB_ADDED2,
+					subscriptionRecord(e.getKey(), e.getValue())));
 		}
 		for (QueuedReference q : s.getQueue().values()) {
 			b = new ByteArrayOutputStream();

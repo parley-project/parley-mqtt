@@ -133,7 +133,9 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 
 	private final NioClient nio = new NioClient("mqtt-client");
 	private final Object lock = new Object();
-	private final Map<String, Integer> subscriptions = new ConcurrentHashMap<>();
+	private final Map<String, Subscription> subscriptions = new ConcurrentHashMap<>();
+	// the Subscription Identifier each subscription was made with, to make it again after a reconnect
+	private final Map<String, Integer> subscriptionIds = new ConcurrentHashMap<>();
 	private volatile ClientState state = new MemoryClientState();
 	private volatile MqttMessageListener messageListener;
 	private volatile MqttConnectionListener connectionListener = new MqttConnectionListener() {
@@ -364,6 +366,24 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 	 * @return completes with the QoS granted to each subscription, 0x80 for one the broker refused
 	 */
 	public CompletableFuture<List<Integer>> subscribe(List<Subscription> subs) {
+		return subscribe(subs, 0);
+	}
+
+	/**
+	 * Subscribes with a Subscription Identifier (MQTT 5.0). The broker puts the identifier into each message it sends for these
+	 * subscriptions; a listener reads it from the message properties ({@code getSubscriptionIdentifiers()}). Subscription options and
+	 * shared subscriptions ({@code $share/group/filter}) are set on the {@link Subscription}s.
+	 *
+	 * @param identifier 1 to 268,435,455, or 0 for none
+	 * @return completes with the QoS granted to each subscription, 0x80 or more for one the broker refused
+	 */
+	public CompletableFuture<List<Integer>> subscribe(List<Subscription> subs, int identifier) {
+		if (identifier < 0 || identifier > 268435455) {
+			throw new IllegalArgumentException("The subscription identifier " + identifier + " is not 1 to 268435455");
+		}
+		if (identifier != 0 && getProtocolVersion() < 5) {
+			throw new IllegalArgumentException("Subscription identifiers need MQTT 5.0");
+		}
 		if (subs == null || subs.isEmpty()) {
 			throw new IllegalArgumentException("Nothing to subscribe to");
 		}
@@ -371,7 +391,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		if (c == null) {
 			return failed(new IllegalStateException("The client is not connected"));
 		}
-		return c.subscribe(new ArrayList<>(subs));
+		return c.subscribe(new ArrayList<>(subs), identifier);
 	}
 
 	public CompletableFuture<List<Integer>> subscribe(String topicFilter, int qos) {
@@ -423,6 +443,10 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 
 	public List<Integer> subscribeAndWait(List<Subscription> subs) throws IOException {
 		return await(subscribe(subs));
+	}
+
+	public List<Integer> subscribeAndWait(List<Subscription> subs, int identifier) throws IOException {
+		return await(subscribe(subs, identifier));
 	}
 
 	public void unsubscribeAndWait(String topicFilter) throws IOException {
@@ -568,6 +592,8 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		final List<Subscription> subscriptions;
 		final List<String> topicFilters;
 
+		int identifier;
+
 		Pending(List<Subscription> subscriptions, List<String> topicFilters) {
 			this.subscriptions = subscriptions;
 			this.topicFilters = topicFilters;
@@ -616,7 +642,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 			}
 		}
 
-		CompletableFuture<List<Integer>> subscribe(List<Subscription> list) {
+		CompletableFuture<List<Integer>> subscribe(List<Subscription> list, int identifier) {
 			int id;
 			try {
 				id = state.reserveId();
@@ -624,9 +650,11 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 				return failed(e);
 			}
 			Pending<List<Integer>> p = new Pending<>(list, null);
+			p.identifier = identifier;
 			subs.put(id, p);
 			try {
-				send(new SubscribePacket(id, list));
+				send(identifier == 0 ? new SubscribePacket(id, list)
+						: new SubscribePacket(id, list, MqttProperties.builder().subscriptionIdentifier(identifier).build()));
 			} catch (IOException e) {
 				subs.remove(id);
 				state.releaseId(id);
@@ -754,7 +782,13 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 					List<Integer> codes = a.getReturnCodes();
 					for (int i = 0; i < pending.subscriptions.size() && i < codes.size(); i++) {
 						if (codes.get(i) < 0x80) {
-							subscriptions.put(pending.subscriptions.get(i).getTopicFilter(), pending.subscriptions.get(i).getQos());
+							Subscription made = pending.subscriptions.get(i);
+							subscriptions.put(made.getTopicFilter(), made);
+							if (pending.identifier != 0) {
+								subscriptionIds.put(made.getTopicFilter(), pending.identifier);
+							} else {
+								subscriptionIds.remove(made.getTopicFilter());
+							}
 						}
 					}
 					pending.future.complete(codes);
@@ -826,9 +860,10 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 			}
 			boolean resubscribe = automatic && (cleanSession || !present) && !subscriptions.isEmpty();
 			if (resubscribe) {
-				List<Subscription> list = new ArrayList<>();
-				new LinkedHashMap<>(subscriptions).forEach((f, q) -> list.add(new Subscription(f, q)));
-				subscribe(list);
+				// one SUBSCRIBE for each identifier, because a SUBSCRIBE has one
+				Map<Integer, List<Subscription>> byId = new LinkedHashMap<>();
+				new LinkedHashMap<>(subscriptions).forEach((f, sub) -> byId.computeIfAbsent(subscriptionIds.getOrDefault(f, 0), k -> new ArrayList<>()).add(sub));
+				byId.forEach((sid, list) -> subscribe(list, sid));
 			}
 			for (OutboundMessage m : state.unacknowledged()) {
 				if (m.isPubrelSent()) {

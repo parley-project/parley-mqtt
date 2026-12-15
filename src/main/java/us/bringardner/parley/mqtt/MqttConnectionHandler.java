@@ -42,6 +42,7 @@ import us.bringardner.parley.mqtt.packet.PingRespPacket;
 import us.bringardner.parley.mqtt.packet.PublishPacket;
 import us.bringardner.parley.mqtt.packet.SubAckPacket;
 import us.bringardner.parley.mqtt.packet.SubscribePacket;
+import us.bringardner.parley.mqtt.packet.Subscription;
 import us.bringardner.parley.mqtt.packet.UnsubAckPacket;
 import us.bringardner.parley.mqtt.packet.UnsubscribePacket;
 import us.bringardner.parley.mqtt.packet.PubRelPacket;
@@ -149,19 +150,18 @@ public class MqttConnectionHandler implements INioHandler {
 			break;
 		case SUBSCRIBE: {
 			SubscribePacket s = (SubscribePacket) p;
-			List<Integer> granted;
-			if (s.getProperties().has(PropertyId.SUBSCRIPTION_IDENTIFIER)) {
-				// subscription identifiers come with step A7c
-				granted = new ArrayList<>();
-				for (int i = 0; i < s.getSubscriptions().size(); i++) {
-					granted.add(ReasonCode.SUBSCRIPTION_IDENTIFIERS_NOT_SUPPORTED.getCode());
+			for (Subscription sub : s.getSubscriptions()) {
+				if (sub.isNoLocal() && sub.getTopicFilter().startsWith("$share/")) {
+					disconnect(ReasonCode.PROTOCOL_ERROR, "No Local is not allowed on a shared subscription (MQTT-3.8.3-4)");
+					return;
 				}
-			} else {
-				granted = broker.subscribe(session, s.getSubscriptions());
 			}
+			Integer identifier = s.getProperties().getSubscriptionIdentifier();
+			List<Boolean> existed = new ArrayList<>();
+			List<Integer> granted = broker.subscribe(session, s.getSubscriptions(), identifier == null ? 0 : identifier, existed);
 			reply(connection, new SubAckPacket(s.getPacketId(), granted));
 			// after SUBACK, so the client knows the subscription before the retained messages arrive
-			broker.sendRetained(session, s.getSubscriptions(), granted);
+			broker.sendRetained(session, s.getSubscriptions(), granted, existed);
 			break;
 		}
 		case UNSUBSCRIBE: {
@@ -268,7 +268,7 @@ public class MqttConnectionHandler implements INioHandler {
 			connection.clearDeadline();
 		}
 		if (five) {
-			MqttProperties.Builder pb = MqttProperties.builder().sharedSubscriptionAvailable(false).subscriptionIdentifierAvailable(false);
+			MqttProperties.Builder pb = MqttProperties.builder();
 			if (assigned) {
 				pb.assignedClientIdentifier(clientId);
 			}

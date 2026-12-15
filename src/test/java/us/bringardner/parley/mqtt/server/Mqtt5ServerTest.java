@@ -149,8 +149,8 @@ class Mqtt5ServerTest {
 		ConnAckPacket a = client(s).connect(v5("a").build());
 		assertEquals(0, a.getReasonCode());
 		assertFalse(a.isSessionPresent());
-		assertEquals(Boolean.FALSE, a.getProperties().getSharedSubscriptionAvailable());
-		assertEquals(Boolean.FALSE, a.getProperties().getSubscriptionIdentifierAvailable());
+		assertNull(a.getProperties().getSharedSubscriptionAvailable(), "not said: shared subscriptions are available");
+		assertNull(a.getProperties().getSubscriptionIdentifierAvailable(), "not said: subscription identifiers are available");
 		assertNull(a.getProperties().getAssignedClientIdentifier());
 	}
 
@@ -309,19 +309,19 @@ class Mqtt5ServerTest {
 	void subscribeAndUnsubscribeAnswerPerFilter() throws Exception {
 		MqttServer s = start();
 		MqttTestClient c = connect5(s, "c");
-		c.send(new SubscribePacket(1, List.of(new Subscription("a/b", 1), new Subscription("$share/g/a/b", 1), new Subscription("c", 2))));
+		c.send(new SubscribePacket(1, List.of(new Subscription("a/b", 1), new Subscription("$share/g", 1), new Subscription("c", 2))));
 		SubAckPacket ack = (SubAckPacket) c.read();
-		assertEquals(List.of(1, 0x9E, 2), ack.getReturnCodes());
+		assertEquals(List.of(1, 0x8F, 2), ack.getReturnCodes());
 		c.send(new SubscribePacket(2, List.of(new Subscription("d", 0), new Subscription("e", 0)),
 				MqttProperties.builder().subscriptionIdentifier(4).build()));
-		assertEquals(List.of(0xA1, 0xA1), ((SubAckPacket) c.read()).getReturnCodes());
+		assertEquals(List.of(0, 0), ((SubAckPacket) c.read()).getReturnCodes());
 		c.send(new UnsubscribePacket(3, List.of("a/b", "never/there", "c")));
 		UnsubAckPacket un = (UnsubAckPacket) c.read();
 		assertEquals(List.of(0, 0x11, 0), un.getReasonCodes());
-		// the shared filter is an ordinary filter for version 4
+		// version 4 has no shared subscriptions, and the broker keeps $share/ for them: it refuses the filter (0x80)
 		MqttTestClient old = connect4(s, "old");
 		old.send(new SubscribePacket(1, List.of(new Subscription("$share/g/a", 0))));
-		assertEquals(List.of(0), ((SubAckPacket) old.read()).getReturnCodes());
+		assertEquals(List.of(0x80), ((SubAckPacket) old.read()).getReturnCodes());
 	}
 
 	// ------------------------------------------------------------------ disconnecting

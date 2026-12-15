@@ -20,6 +20,7 @@ package us.bringardner.parley.mqtt;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -165,7 +166,7 @@ class Mqtt5ClientTest {
 		MqttClient c = client(s, "", 5);
 		c.connectAndWait();
 		assertNotNull(c.getAssignedClientId());
-		assertEquals(Boolean.FALSE, c.getServerProperties().getSharedSubscriptionAvailable());
+		assertNull(c.getServerProperties().getSharedSubscriptionAvailable(), "not said: shared subscriptions are available");
 		assertTrue(c.isConnected());
 	}
 
@@ -209,6 +210,50 @@ class Mqtt5ClientTest {
 	}
 
 	@Test
+	void theClientSubscribesWithAnIdentifierAndOptions() throws Exception {
+		MqttServer s = start();
+		MqttClient c = client(s, "ident", 5);
+		c.setCleanSession(true);
+		Inbox in = new Inbox();
+		c.setMessageListener(in);
+		c.connectAndWait();
+		assertEquals(List.of(0), c.subscribeAndWait(List.of(new Subscription("id/#", 0, true, false, 0)), 12));
+		MqttClient other = client(s, "other", 5);
+		other.connectAndWait();
+		other.publishAndWait("id/a", "x".getBytes(StandardCharsets.UTF_8), 0, false);
+		assertEquals(List.of(12), in.next().properties.getSubscriptionIdentifiers());
+		// no-local: its own message does not come back
+		c.publishAndWait("id/b", "mine".getBytes(StandardCharsets.UTF_8), 0, false);
+		other.publishAndWait("id/c", "yours".getBytes(StandardCharsets.UTF_8), 0, false);
+		assertEquals("yours", in.next().text);
+	}
+
+	@Test
+	void sharedSubscriptionsShareTheMessagesBetweenClients() throws Exception {
+		MqttServer s = start();
+		MqttClient a = client(s, "wa", 5);
+		MqttClient b = client(s, "wb", 5);
+		Inbox ia = new Inbox();
+		Inbox ib = new Inbox();
+		a.setMessageListener(ia);
+		b.setMessageListener(ib);
+		a.connectAndWait();
+		b.connectAndWait();
+		assertEquals(List.of(1), a.subscribeAndWait("$share/workers/job/#", 1));
+		assertEquals(List.of(1), b.subscribeAndWait("$share/workers/job/#", 1));
+		MqttClient pub = client(s, "boss", 5);
+		pub.connectAndWait();
+		for (int i = 0; i < 4; i++) {
+			pub.publishAndWait("job/x", ("j" + i).getBytes(StandardCharsets.UTF_8), 1, false);
+		}
+		ia.next();
+		ia.next();
+		ib.next();
+		ib.next();
+		assertTrue(ia.queue.isEmpty() && ib.queue.isEmpty(), "four messages, two each");
+	}
+
+	@Test
 	void aPublishWithNoSubscribersStillSucceeds() throws Exception {
 		MqttServer s = start();
 		MqttClient c = client(s, "alone", 5);
@@ -221,8 +266,8 @@ class Mqtt5ClientTest {
 		MqttServer s = start();
 		MqttClient c = client(s, "c", 5);
 		c.connectAndWait();
-		List<Integer> codes = c.subscribeAndWait(List.of(new Subscription("ok/#", 1), new Subscription("$share/g/x", 1)));
-		assertEquals(List.of(1, 0x9E), codes);
+		List<Integer> codes = c.subscribeAndWait(List.of(new Subscription("ok/#", 1), new Subscription("$share/g", 1)));
+		assertEquals(List.of(1, 0x8F), codes);
 	}
 
 	@Test

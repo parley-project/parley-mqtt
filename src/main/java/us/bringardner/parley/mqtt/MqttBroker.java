@@ -54,6 +54,7 @@ import us.bringardner.parley.mqtt.session.TopicTree;
 import us.bringardner.parley.mqtt.store.MqttStore;
 import us.bringardner.parley.mqtt.store.ReferenceState;
 import us.bringardner.parley.mqtt.store.StoredMessage;
+import us.bringardner.parley.mqtt.store.StoredSubscription;
 import us.bringardner.parley.mqtt.store.StoredSession;
 
 /**
@@ -169,8 +170,18 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 	 *
 	 * @return null if the message has expired and is not to be delivered
 	 */
-	private PublishPacket publishPacket(int version, StoredMessage m, boolean dup, int qos, boolean retain, int packetId) {
+	private PublishPacket publishPacket(String clientId, int version, StoredMessage m, boolean dup, int qos, boolean retain, int packetId) {
 		MqttProperties props = propertiesOf(m);
+		if (version >= 5) {
+			List<Integer> ids = tree.identifiersOf(clientId, m.getTopicName());
+			if (!ids.isEmpty()) {
+				MqttProperties.Builder b = props.toBuilder();
+				for (int i : ids) {
+					b.subscriptionIdentifier(i);
+				}
+				props = b.build();
+			}
+		}
 		long left = millisLeft(m, props);
 		if (props.getMessageExpiryInterval() != null) {
 			if (left <= 0) {
@@ -236,9 +247,9 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 			for (String id : r.cleanSessions) {
 				store.deleteSession(id);
 			}
-			for (Map.Entry<String, Map<String, Integer>> e : r.subscriptions.entrySet()) {
+			for (Map.Entry<String, Map<String, StoredSubscription>> e : r.subscriptionDetails.entrySet()) {
 				if (!r.cleanSessions.contains(e.getKey())) {
-					for (Map.Entry<String, Integer> s : e.getValue().entrySet()) {
+					for (Map.Entry<String, StoredSubscription> s : e.getValue().entrySet()) {
 						tree.subscribe(e.getKey(), s.getKey(), s.getValue());
 					}
 				}
@@ -703,7 +714,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 						st.remove(r);
 						continue;
 					}
-					PublishPacket pp = publishPacket(cs.getProtocolVersion(), m, true, r.getQos(), r.isRetain(), r.getPacketId());
+					PublishPacket pp = publishPacket(cs.getClientId(), cs.getProtocolVersion(), m, true, r.getQos(), r.isRetain(), r.getPacketId());
 					byte[] data = pp == null ? null : bytes(pp, cs.getProtocolVersion());
 					if (data == null || !fits(cs, data)) {
 						logDebug(() -> "Not sending message " + m.getId() + " again to " + cs + ": " + (data == null ? "it expired" : "it is larger than the client accepts"));
@@ -743,7 +754,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 					continue;
 				}
 				int packetId = st.allocatePacketId();
-				PublishPacket pp = publishPacket(cs.getProtocolVersion(), m, false, r.getQos(), r.isRetain(), packetId);
+				PublishPacket pp = publishPacket(id, cs.getProtocolVersion(), m, false, r.getQos(), r.isRetain(), packetId);
 				byte[] data = pp == null ? null : bytes(pp, cs.getProtocolVersion());
 				if (data == null || !fits(cs, data)) {
 					logDebug(() -> "Not sending message " + m.getId() + " to " + id + ": " + (data == null ? "it expired" : "it is larger than the client accepts"));
@@ -804,16 +815,37 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 	 * @return the return codes for SUBACK, one per subscription
 	 */
 	public List<Integer> subscribe(ClientSession session, List<Subscription> subscriptions) throws IOException {
+		return subscribe(session, subscriptions, 0, null);
+	}
+
+	/**
+	 * Adds subscriptions with their MQTT 5.0 options.
+	 *
+	 * @param identifier the Subscription Identifier of the SUBSCRIBE packet, or 0 if it has none
+	 * @param existed if not null, one entry is added for each subscription: true if the client already had a subscription to the filter
+	 * @return the return codes for SUBACK, one per subscription
+	 */
+	public List<Integer> subscribe(ClientSession session, List<Subscription> subscriptions, int identifier, List<Boolean> existed) throws IOException {
 		List<Integer> codes = new ArrayList<>();
 		for (Subscription s : subscriptions) {
-			if (session.getProtocolVersion() >= 5 && s.getTopicFilter().startsWith("$share/")) {
-				// shared subscriptions are not supported yet
-				codes.add(ReasonCode.SHARED_SUBSCRIPTIONS_NOT_SUPPORTED.getCode());
+			String filter = s.getTopicFilter();
+			boolean shared = filter.startsWith("$share/");
+			if (shared && (session.getProtocolVersion() < 5 || TopicTree.shareName(filter) == null
+					|| TopicTree.shareName(filter).isEmpty() || TopicTree.plainFilter(filter).isEmpty())) {
+				// 3.1.1 has no shared subscriptions, and the share name and the filter must both be there
+				codes.add(session.getProtocolVersion() < 5 ? 0x80 : ReasonCode.TOPIC_FILTER_INVALID.getCode());
+				if (existed != null) {
+					existed.add(false);
+				}
 				continue;
 			}
 			int granted = Math.min(s.getQos(), MAX_GRANTED_QOS);
-			store.addSubscription(session.getClientId(), s.getTopicFilter(), granted);
-			tree.subscribe(session.getClientId(), s.getTopicFilter(), granted);
+			StoredSubscription sub = new StoredSubscription(granted, s.isNoLocal(), s.isRetainAsPublished(), s.getRetainHandling(), identifier);
+			if (existed != null) {
+				existed.add(tree.hasSubscription(session.getClientId(), filter));
+			}
+			store.addSubscription(session.getClientId(), filter, sub);
+			tree.subscribe(session.getClientId(), filter, sub);
 			codes.add(granted);
 		}
 		return codes;
@@ -837,8 +869,22 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 	 * @param granted what {@link #subscribe} returned
 	 */
 	public void sendRetained(ClientSession session, List<Subscription> subscriptions, List<Integer> granted) throws IOException {
+		sendRetained(session, subscriptions, granted, null);
+	}
+
+	/**
+	 * As {@link #sendRetained(ClientSession, List, List)}, keeping to each subscription's Retain Handling: 0 sends them, 1 only when
+	 * the subscription is new, 2 not at all. A shared subscription never gets retained messages.
+	 *
+	 * @param existed what {@link #subscribe(ClientSession, List, int, List)} filled in, or null to treat every subscription as new
+	 */
+	public void sendRetained(ClientSession session, List<Subscription> subscriptions, List<Integer> granted, List<Boolean> existed) throws IOException {
 		for (int i = 0; i < subscriptions.size(); i++) {
-			if (granted.get(i) >= 0x80) {
+			if (granted.get(i) >= 0x80 || subscriptions.get(i).getTopicFilter().startsWith("$share/")) {
+				continue;
+			}
+			int handling = subscriptions.get(i).getRetainHandling();
+			if (handling == 2 || (handling == 1 && existed != null && existed.get(i))) {
 				continue;
 			}
 			for (Map.Entry<String, Long> e : retained.match(subscriptions.get(i).getTopicFilter()).entrySet()) {
@@ -848,7 +894,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 				}
 				int qos = Math.min(granted.get(i), m.getQos());
 				if (qos == 0) {
-					PublishPacket pp = publishPacket(session.getProtocolVersion(), m, false, 0, true, 0);
+					PublishPacket pp = publishPacket(session.getClientId(), session.getProtocolVersion(), m, false, 0, true, 0);
 					if (pp != null) {
 						byte[] data = bytes(pp, session.getProtocolVersion());
 						if (fits(session, data)) {
@@ -957,21 +1003,36 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 				}
 			}
 			byte[][] qos0 = new byte[6][];
-			for (Map.Entry<String, Integer> e : tree.match(topicName).entrySet()) {
-				int effective = Math.min(e.getValue(), qos);
+			String from = publisher == null ? null : publisher.getClientId();
+			for (Map.Entry<String, TopicTree.Matched> e : tree.matchFor(topicName, from, this::pickMember).entrySet()) {
+				int effective = Math.min(e.getValue().getQos(), qos);
 				String id = e.getKey();
+				// the retain flag of the published message is kept only for a subscription that asked for it
+				boolean keepRetain = retain && e.getValue().isRetainAsPublished();
 				matched++;
 				try {
 					if (effective == 0) {
 						ClientSession s = online.get(id);
 						if (s != null && s.isReady()) {
 							int v = s.getProtocolVersion();
-							if (qos0[v] == null) {
-								qos0[v] = bytes(new PublishPacket(false, 0, false, topicName, 0, payload, v >= 5 ? sendProps : MqttProperties.EMPTY), v);
+							byte[] data;
+							if (v >= 5 && (keepRetain || !e.getValue().getIdentifiers().isEmpty())) {
+								MqttProperties.Builder pb = sendProps.toBuilder();
+								for (int sid : e.getValue().getIdentifiers()) {
+									pb.subscriptionIdentifier(sid);
+								}
+								data = bytes(new PublishPacket(false, 0, keepRetain, topicName, 0, payload, pb.build()), v);
+							} else if (keepRetain) {
+								data = bytes(new PublishPacket(false, 0, true, topicName, 0, payload, MqttProperties.EMPTY), v);
+							} else {
+								if (qos0[v] == null) {
+									qos0[v] = bytes(new PublishPacket(false, 0, false, topicName, 0, payload, v >= 5 ? sendProps : MqttProperties.EMPTY), v);
+								}
+								data = qos0[v];
 							}
-							if (!fits(s, qos0[v])) {
+							if (!fits(s, data)) {
 								logDebug(() -> "A message on " + topicName + " is larger than " + id + " accepts: left out");
-							} else if (!s.sendOptional(qos0[v])) {
+							} else if (!s.sendOptional(data)) {
 								logDebug(() -> "Left a message on " + topicName + " out for " + id + ", which is slow to read");
 							}
 						}
@@ -980,7 +1041,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 							m = store.putMessage(topicName, qos, false, payload, propBytes);
 							mine = true;
 						}
-						enqueue(id, m, effective, false);
+						enqueue(id, m, effective, keepRetain);
 					}
 				} catch (IOException ex) {
 					logWarn("Could not deliver a message on " + topicName + " to " + id + ": " + ex.getMessage());
@@ -992,6 +1053,29 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 			}
 		}
 		return matched;
+	}
+
+	/**
+	 * Chooses the member of a shared subscription that gets a message: one that is connected and has room in its queue, taking turns;
+	 * if no member is, one that has a session to queue it in.
+	 */
+	private String pickMember(List<String> members, int turn) {
+		List<String> ready = new ArrayList<>();
+		List<String> keeping = new ArrayList<>();
+		// no lock of the broker is taken here: the topic tree calls this while it holds its own lock
+		for (String id : members) {
+			ClientSession cs = online.get(id);
+			if (cs != null) {
+				keeping.add(id);
+				if (cs.isReady() && cs.getState().size() < options.getMaxQueuedMessages()) {
+					ready.add(id);
+				}
+			} else if (store.hasSession(id)) {
+				keeping.add(id);
+			}
+		}
+		List<String> from = ready.isEmpty() ? keeping : ready;
+		return from.isEmpty() ? null : from.get(turn % from.size());
 	}
 
 	/** Queues a message for a client, connected or not, and sends it if the client is connected and has room */
