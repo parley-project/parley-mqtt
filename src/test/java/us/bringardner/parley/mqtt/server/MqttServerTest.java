@@ -544,7 +544,9 @@ class MqttServerTest {
 		MqttServer s = start();
 		MqttTestClient pub = client(s);
 		pub.connect(connect("pub").build());
-		pub.send(new PublishPacket(false, 0, true, "r/1", 0, "kept".getBytes(StandardCharsets.UTF_8)));
+		// QoS 1, so the broker has stored the message when it answers; with QoS 0 the subscription could come first
+		pub.send(new PublishPacket(false, 1, true, "r/1", 7, "kept".getBytes(StandardCharsets.UTF_8)));
+		assertTrue(pub.read() instanceof PubAckPacket);
 		MqttTestClient sub = client(s);
 		sub.connect(connect("sub").build());
 		sub.send(new SubscribePacket(1, List.of(new Subscription("r/#", 0))));

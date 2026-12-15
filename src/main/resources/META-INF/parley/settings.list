@@ -1,0 +1,43 @@
+# The settings parley-mqtt reads, for the servers' start-up check (parley-net's KnownSettings:
+# the format is described there). Add a name here when code here starts reading it.
+# The broker's prefixes, so the framework's names (dataStore, port, authenticationProvider, keyStoreName, ...) are known under them:
+# The names the broker and its sessions use are read from parley.mqtt only; the others the TLS server reads from parley.mqtts, else parley.mqtt.
+# parley.mqtt is the plain port, parley.mqtts the TLS port (which falls back to the names of parley.mqtt for the ones it does not set)
+prefix parley.mqtt
+prefix parley.mqtts
+parley.{mqtt,mqtts}.configFile
+parley.mqtt.syncWrites
+parley.{mqtt,mqtts}.allowAnonymous
+parley.{mqtt,mqtts}.maxPacketSize
+parley.{mqtt,mqtts}.connectTimeout
+parley.{mqtt,mqtts}.handlerThreads
+parley.{mqtt,mqtts}.maxPendingWriteBytes
+parley.mqtt.maxInflight
+parley.mqtt.maxQueuedMessages
+parley.mqtt.queueFullPolicy
+parley.mqtt.sessionExpiry
+parley.mqtt.maxOfflineSessions
+parley.{mqtt,mqtts}.responseInformation
+parley.{mqtt,mqtts}.topicAliasMaximum
+parley.{mqtt,mqtts}.protocolVersions
+parley.mqtt.sweepInterval
+# the client (MqttClient, and so MqttPub and MqttSub) and its TLS settings
+parley.mqtt.client.host
+parley.mqtt.client.port
+parley.mqtt.client.clientId
+parley.mqtt.client.cleanSession
+parley.mqtt.client.protocolVersion
+parley.mqtt.client.keepAlive
+parley.mqtt.client.userName
+parley.mqtt.client.password
+parley.mqtt.client.connectTimeout
+parley.mqtt.client.responseTimeout
+parley.mqtt.client.reconnect
+parley.mqtt.client.reconnectInitialDelay
+parley.mqtt.client.reconnectMaxDelay
+parley.mqtt.client.secure
+parley.mqtt.client.keyStoreName
+parley.mqtt.client.keyStorePassword
+parley.mqtt.client.keyStoreType
+parley.mqtt.client.algorithm
+parley.mqtt.client.protocol
