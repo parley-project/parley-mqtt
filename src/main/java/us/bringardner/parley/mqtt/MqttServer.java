@@ -689,6 +689,7 @@ public class MqttServer extends NioServer {
 				.setter(value -> setSweepInterval(Durations.parse(value)))
 				.getter(() -> Durations.format(getSweepInterval()))
 				.build());
+		TlsDescriptors.addTo(ret, this, "the broker's port");
 		return ret;
 	}
 }

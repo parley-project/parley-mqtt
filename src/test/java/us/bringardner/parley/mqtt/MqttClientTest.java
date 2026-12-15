@@ -479,6 +479,7 @@ class MqttClientTest {
 		assertTrue(c.isCleanSession());
 		assertFalse(c.isReconnect());
 		assertEquals(60000, c.getKeepAlive());
-		assertEquals(13, c.getSettingDescriptors().size());
+		// the 13 of the client and the 6 TLS settings of its base class
+		assertEquals(19, c.getSettingDescriptors().size());
 	}
 }

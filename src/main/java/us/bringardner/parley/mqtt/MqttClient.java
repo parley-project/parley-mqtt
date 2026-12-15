@@ -1340,7 +1340,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		reconnectMaxDelay = milliseconds;
 	}
 
-	/** @return the descriptors of the client's settings (TLS is described by the secure setting of the base object) */
+	/** @return the descriptors of the client's settings (with the TLS settings of the base object) */
 	public List<SettingDescriptor> getSettingDescriptors() {
 		List<SettingDescriptor> ret = new ArrayList<>();
 		ret.add(SettingDescriptor.builder(PROPERTY_HOST, SettingType.TEXT)
@@ -1409,6 +1409,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 				.description("The longest wait between attempts to connect again.")
 				.defaultValue(Durations.format(DEFAULT_RECONNECT_MAX_DELAY)).min(1).advanced(true)
 				.setter(v -> setReconnectMaxDelay(Durations.parse(v))).getter(() -> Durations.format(getReconnectMaxDelay())).build());
+		TlsDescriptors.addTo(ret, this, "the connection to the broker");
 		return Collections.unmodifiableList(ret);
 	}
 }
