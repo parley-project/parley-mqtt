@@ -95,8 +95,11 @@ class MqttFrameDecoderTest {
 		assertArrayEquals(ok, array(d.decode(ByteBuffer.wrap(ok))));
 		// refused when the length is known, before the packet is all there
 		ByteBuffer big = ByteBuffer.wrap(new byte[] { 0x30, 101 });
-		MqttProtocolException e = assertThrows(MqttProtocolException.class, () -> d.decode(big));
-		assertEquals(true, e.getMessage().contains("101"));
+		assertArrayEquals(MqttFrameDecoder.TOO_LARGE_FRAME, array(d.decode(big)));
+		// the rest of that packet, and anything after it, is ignored
+		ByteBuffer more = ByteBuffer.wrap(packet(10));
+		assertEquals(null, d.decode(more));
+		assertEquals(0, more.remaining());
 		assertEquals(268_435_455, new MqttFrameDecoder(268_435_455).getMaxPacketSize());
 		assertThrows(IllegalArgumentException.class, () -> new MqttFrameDecoder(-1));
 		assertThrows(IllegalArgumentException.class, () -> new MqttFrameDecoder(268_435_456));

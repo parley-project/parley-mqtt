@@ -39,7 +39,14 @@ public class MqttFrameDecoder implements IFrameDecoder {
 	/** The longest packet (remaining length, in bytes) accepted by default: 1 MB */
 	public static final int DEFAULT_MAX_PACKET_SIZE = 1024 * 1024;
 
+	/**
+	 * What decode returns, once, for a packet that is too long: a frame with the reserved packet type 15, which no real
+	 * packet has. The handler then knows the cause and can tell an MQTT 5.0 client (reason code 0x95) before it closes.
+	 */
+	public static final byte[] TOO_LARGE_FRAME = { (byte) 0xF0, 0 };
+
 	private final int maxPacketSize;
+	private boolean discarding;
 
 	public MqttFrameDecoder() {
 		this(DEFAULT_MAX_PACKET_SIZE);
@@ -62,13 +69,18 @@ public class MqttFrameDecoder implements IFrameDecoder {
 
 	/**
 	 * @return one whole packet, or null when the input doesn't hold one yet (nothing is consumed)
-	 * @throws MqttProtocolException if the packet type is reserved, the remaining length is longer
-	 * than four bytes, or the packet is over the maximum size
+	 * @return TOO_LARGE_FRAME if the packet is over the maximum size (then the rest of the input is ignored)
+	 * @throws MqttProtocolException if the packet type is reserved or the remaining length is longer than four bytes
 	 */
 	@Override
 	public ByteBuffer decode(ByteBuffer in) throws IOException {
 		int pos = in.position();
 		int end = in.limit();
+		if (discarding) {
+			// the connection is about to be closed: what is left of the oversized packet is ignored
+			in.position(end);
+			return null;
+		}
 		if (pos >= end) {
 			return null;
 		}
@@ -95,7 +107,9 @@ public class MqttFrameDecoder implements IFrameDecoder {
 			shift += 7;
 		}
 		if (length > maxPacketSize) {
-			throw new MqttProtocolException("The packet length " + length + " is over the maximum " + maxPacketSize);
+			discarding = true;
+			in.position(end);
+			return ByteBuffer.wrap(TOO_LARGE_FRAME.clone());
 		}
 		int total = 1 + lengthBytes + (int) length;
 		if (in.remaining() < total) {

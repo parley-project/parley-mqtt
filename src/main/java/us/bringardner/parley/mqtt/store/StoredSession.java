@@ -32,6 +32,9 @@ public class StoredSession {
 	private final String clientId;
 	private boolean cleanSession;
 	private long disconnectedAt;
+	private long sessionExpiry = -1;
+	private long willMessageId;
+	private long willFireAt;
 	private final Map<String, Integer> subscriptions = new LinkedHashMap<>();
 	private final Map<Long, QueuedReference> queue = new LinkedHashMap<>();
 	private final Map<Integer, Long> inbound = new LinkedHashMap<>();
@@ -52,6 +55,30 @@ public class StoredSession {
 	/** @return wall-clock milliseconds when the client last disconnected, 0 while it is connected or has not yet */
 	public long getDisconnectedAt() {
 		return disconnectedAt;
+	}
+
+	/** @return this session's own lifetime offline in milliseconds, or -1 if it has none and the broker's setting applies */
+	public long getSessionExpiry() {
+		return sessionExpiry;
+	}
+
+	/** @return the ID of the message of a will waiting for its delay, or 0 if there is none */
+	public long getWillMessageId() {
+		return willMessageId;
+	}
+
+	/** @return wall-clock milliseconds when the waiting will is to be published */
+	public long getWillFireAt() {
+		return willFireAt;
+	}
+
+	void setSessionExpiry(long v) {
+		sessionExpiry = v;
+	}
+
+	void setWill(long messageId, long fireAt) {
+		willMessageId = messageId;
+		willFireAt = fireAt;
 	}
 
 	/** @return topic filter to the QoS granted, in the order added; not modifiable */
@@ -94,7 +121,7 @@ public class StoredSession {
 
 	/** @return how many entries a rewritten log would hold */
 	int liveEntries() {
-		return 2 + subscriptions.size() + queue.size() + inbound.size();
+		return 2 + subscriptions.size() + queue.size() + inbound.size() + (willMessageId != 0 ? 1 : 0);
 	}
 
 	@Override

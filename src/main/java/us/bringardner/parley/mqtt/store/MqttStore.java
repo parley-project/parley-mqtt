@@ -85,6 +85,10 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 		public final Set<String> cleanSessions = new HashSet<>();
 		/** Client ID to the wall-clock time the client disconnected, for every session read; 0 for a client that was connected when the broker stopped */
 		public final Map<String, Long> disconnectedAt = new LinkedHashMap<>();
+		/** Client ID to the session's own expiry in milliseconds, for the sessions that have one */
+		public final Map<String, Long> sessionExpiry = new LinkedHashMap<>();
+		/** Client ID to {message ID, wall-clock time to publish} of a will waiting for its delay */
+		public final Map<String, long[]> pendingWills = new LinkedHashMap<>();
 
 		@Override
 		public String toString() {
@@ -280,6 +284,14 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 					}
 					r.sessions++;
 					r.disconnectedAt.put(p.session.getClientId(), p.session.getDisconnectedAt());
+					if (p.session.getSessionExpiry() >= 0) {
+						r.sessionExpiry.put(p.session.getClientId(), p.session.getSessionExpiry());
+					}
+					if (p.session.getWillMessageId() != 0) {
+						ref(p.session.getWillMessageId());
+						r.references++;
+						r.pendingWills.put(p.session.getClientId(), new long[] { p.session.getWillMessageId(), p.session.getWillFireAt() });
+					}
 					if (p.session.isCleanSession()) {
 						r.cleanSessions.add(p.session.getClientId());
 					}
@@ -514,6 +526,9 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 			for (long id : s.getInbound().values()) {
 				unref(id);
 			}
+			if (s.getWillMessageId() != 0) {
+				unref(s.getWillMessageId());
+			}
 		}
 	}
 
@@ -651,6 +666,55 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 		}
 	}
 
+	/** Records how long the session may stay offline, in milliseconds; the broker's setting caps what the client asked for */
+	public void setSessionExpiry(String clientId, long millis) throws IOException {
+		ByteArrayOutputStream b = new ByteArrayOutputStream();
+		StoreFormat.putLong(b, millis);
+		synchronized (lockFor(clientId)) {
+			append(clientId, StoreFormat.REC_EXPIRY, b.toByteArray(), 0);
+		}
+	}
+
+	/**
+	 * Keeps a will until its Will Delay Interval has passed. The session holds a reference to the message, so give up the one
+	 * {@link #putMessage} held with {@link #endPublish}. The session must not already have a will waiting.
+	 *
+	 * @param fireAt wall-clock milliseconds when to publish it
+	 */
+	public void setWill(String clientId, long messageId, long fireAt) throws IOException {
+		ByteArrayOutputStream b = new ByteArrayOutputStream();
+		StoreFormat.putLong(b, messageId);
+		StoreFormat.putLong(b, fireAt);
+		synchronized (lockFor(clientId)) {
+			append(clientId, StoreFormat.REC_WILL_SET, b.toByteArray(), 1);
+			ref(messageId);
+		}
+	}
+
+	/** The waiting will was published or cancelled: gives up the session's reference to its message; nothing happens if there is none */
+	public void clearWill(String clientId) throws IOException {
+		synchronized (lockFor(clientId)) {
+			if (!meta.containsKey(clientId)) {
+				return;
+			}
+			FileSource f = sessionFile(clientId);
+			long id;
+			try {
+				id = parseSession(readAll(f), f.getName()).session.getWillMessageId();
+			} catch (DamagedException e) {
+				isolate(f, e.getMessage());
+				meta.remove(clientId);
+				return;
+			}
+			if (id == 0) {
+				return;
+			}
+			append(clientId, StoreFormat.REC_WILL_CLEARED, new byte[0], -1);
+			unref(id);
+			compactIfNeeded(clientId);
+		}
+	}
+
 	/** The client connected again: clears the disconnect time */
 	public void markConnected(String clientId) throws IOException {
 		markDisconnected(clientId, 0);
@@ -780,6 +844,17 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 		case StoreFormat.REC_INBOUND_RELEASED:
 			s.held().remove(b.getShort() & 0xffff);
 			break;
+		case StoreFormat.REC_EXPIRY:
+			s.setSessionExpiry(b.getLong());
+			break;
+		case StoreFormat.REC_WILL_SET: {
+			long id = b.getLong();
+			s.setWill(id, b.getLong());
+			break;
+		}
+		case StoreFormat.REC_WILL_CLEARED:
+			s.setWill(0, 0);
+			break;
 		default:
 			throw new DamagedException("a record has the unknown type " + type);
 		}
@@ -796,6 +871,17 @@ public class MqttStore extends BaseObject implements AutoCloseable {
 		ByteArrayOutputStream b = new ByteArrayOutputStream();
 		StoreFormat.putLong(b, s.getDisconnectedAt());
 		recs.add(StoreFormat.record(StoreFormat.REC_DISCONNECTED, b.toByteArray()));
+		if (s.getSessionExpiry() >= 0) {
+			b = new ByteArrayOutputStream();
+			StoreFormat.putLong(b, s.getSessionExpiry());
+			recs.add(StoreFormat.record(StoreFormat.REC_EXPIRY, b.toByteArray()));
+		}
+		if (s.getWillMessageId() != 0) {
+			b = new ByteArrayOutputStream();
+			StoreFormat.putLong(b, s.getWillMessageId());
+			StoreFormat.putLong(b, s.getWillFireAt());
+			recs.add(StoreFormat.record(StoreFormat.REC_WILL_SET, b.toByteArray()));
+		}
 		for (Map.Entry<String, Integer> e : s.getSubscriptions().entrySet()) {
 			b = new ByteArrayOutputStream();
 			StoreFormat.putString(b, e.getKey());

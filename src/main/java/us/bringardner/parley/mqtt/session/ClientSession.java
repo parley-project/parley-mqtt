@@ -73,6 +73,12 @@ public class ClientSession {
 			return properties;
 		}
 
+		/** @return the Will Delay Interval in seconds, 0 for none */
+		public long getDelaySeconds() {
+			Long v = properties.getWillDelayInterval();
+			return v == null ? 0 : v;
+		}
+
 		public String getTopicName() {
 			return topicName;
 		}
@@ -92,7 +98,10 @@ public class ClientSession {
 
 	private final String clientId;
 	private final boolean cleanStart;
-	private final boolean ephemeral;
+	private volatile boolean ephemeral;
+	private volatile long expiryMillis = -1;
+	private volatile int receiveMaximum = 65535;
+	private volatile long maxPacketSize;
 	private final int protocolVersion;
 	private final Link link;
 	private final long maxPendingBytes;
@@ -138,6 +147,38 @@ public class ClientSession {
 	/** @return true if the session ends when the connection does */
 	public boolean isEphemeral() {
 		return ephemeral;
+	}
+
+	/** Changes whether the session ends with the connection; MQTT 5.0 DISCONNECT may set the Session Expiry Interval to 0 */
+	public void setEphemeral(boolean v) {
+		ephemeral = v;
+	}
+
+	/** @return how long the session may stay offline in milliseconds (MQTT 5.0, already capped by the broker); -1 for the broker's setting */
+	public long getExpiryMillis() {
+		return expiryMillis;
+	}
+
+	public void setExpiryMillis(long v) {
+		expiryMillis = v;
+	}
+
+	/** @return the most QoS 1 and 2 messages the client wants in flight (its Receive Maximum), 65535 if it gave none */
+	public int getReceiveMaximum() {
+		return receiveMaximum;
+	}
+
+	public void setReceiveMaximum(int v) {
+		receiveMaximum = v;
+	}
+
+	/** @return the largest packet the client accepts in bytes (its Maximum Packet Size), 0 for no limit */
+	public long getMaxPacketSize() {
+		return maxPacketSize;
+	}
+
+	public void setMaxPacketSize(long v) {
+		maxPacketSize = v;
 	}
 
 	/** Closes the connection once what is queued has been written */

@@ -327,17 +327,6 @@ class Mqtt5ServerTest {
 	// ------------------------------------------------------------------ disconnecting
 
 	@Test
-	void aTopicAliasIsRefusedForNow() throws Exception {
-		MqttServer s = start();
-		MqttTestClient c = connect5(s, "c");
-		c.send(publish(0, 0, "t", "x", MqttProperties.builder().topicAlias(1).build()));
-		MqttPacket p = c.read();
-		assertTrue(p instanceof DisconnectPacket);
-		assertEquals(0x94, p.getReasonCode());
-		assertTrue(c.closedWithin(3000));
-	}
-
-	@Test
 	void aSubscriptionIdentifierInAPublishIsAProtocolError() throws Exception {
 		MqttServer s = start();
 		MqttTestClient c = connect5(s, "c");

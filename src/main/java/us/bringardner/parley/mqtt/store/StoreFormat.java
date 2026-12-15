@@ -62,6 +62,11 @@ class StoreFormat {
 	static final int REC_DISCONNECTED = 7;
 	static final int REC_INBOUND_HELD = 8;
 	static final int REC_INBOUND_RELEASED = 9;
+	/** The session's own expiry in milliseconds (MQTT 5.0 Session Expiry Interval, capped by the broker) */
+	static final int REC_EXPIRY = 10;
+	/** A will waiting for its Will Delay Interval: message ID, time to publish it */
+	static final int REC_WILL_SET = 11;
+	static final int REC_WILL_CLEARED = 12;
 
 	/** A file that can't be read: the store moves it aside */
 	static class DamagedException extends IOException {

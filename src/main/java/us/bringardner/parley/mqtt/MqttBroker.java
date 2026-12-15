@@ -23,11 +23,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 import us.bringardner.parley.core.BaseObject;
 import us.bringardner.parley.core.cache.ExpiringCache;
 import us.bringardner.parley.core.cache.ExpiringCacheAdapter;
 import us.bringardner.parley.files.FileSource;
+import us.bringardner.parley.core.NamedExecutors;
 import us.bringardner.parley.mqtt.codec.MqttProtocolException;
 import us.bringardner.parley.mqtt.codec.PropertyBytes;
 import us.bringardner.parley.mqtt.packet.DisconnectPacket;
@@ -88,6 +92,11 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 	// client ID to the time it disconnected, for every session that is kept and offline
 	private final Map<String, Long> disconnectedAt = new ConcurrentHashMap<>();
 	private final ExpiringCache<String, SessionState> offline;
+	// client ID to the session's own time offline, for sessions of MQTT 5.0 clients (else the setting applies)
+	private final Map<String, Long> expiryMillis = new ConcurrentHashMap<>();
+	// client ID to the timer of a will that waits for its Will Delay Interval
+	private final Map<String, ScheduledFuture<?>> pendingWills = new ConcurrentHashMap<>();
+	private ScheduledExecutorService willTimer;
 	// connect, disconnect, expiry and finding a session's state take it, so a client ID is dealt with in order
 	private final Object connectLock = new Object();
 	private boolean opened;
@@ -131,17 +140,67 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 		return props.only(FORWARDED);
 	}
 
-	/** The PUBLISH to send to a client of the version for a stored message; a 3.1.1 client gets no properties */
+	private MqttProperties propertiesOf(StoredMessage m) {
+		if (m.getProperties().length == 0) {
+			return MqttProperties.EMPTY;
+		}
+		try {
+			return PropertyBytes.fromBytes(m.getProperties(), PropertyScope.PUBLISH);
+		} catch (MqttProtocolException e) {
+			logWarn("The properties of message " + m.getId() + " can't be read, so they are not sent: " + e.getMessage());
+			return MqttProperties.EMPTY;
+		}
+	}
+
+	/** @return milliseconds the message may still be delivered, or -1 if it has no Message Expiry Interval; 0 or less if it has expired */
+	private long millisLeft(StoredMessage m, MqttProperties props) {
+		Long interval = props.getMessageExpiryInterval();
+		return interval == null ? -1 : interval * 1000L - (now() - m.getPublishedAt());
+	}
+
+	private boolean isExpired(StoredMessage m) {
+		MqttProperties props = propertiesOf(m);
+		return props.getMessageExpiryInterval() != null && millisLeft(m, props) <= 0;
+	}
+
+	/**
+	 * The PUBLISH to send to a client of the version for a stored message; a 3.1.1 client gets no properties. A 5.0 client gets the
+	 * Message Expiry Interval that is left.
+	 *
+	 * @return null if the message has expired and is not to be delivered
+	 */
 	private PublishPacket publishPacket(int version, StoredMessage m, boolean dup, int qos, boolean retain, int packetId) {
-		MqttProperties props = MqttProperties.EMPTY;
-		if (version >= 5 && m.getProperties().length > 0) {
-			try {
-				props = PropertyBytes.fromBytes(m.getProperties(), PropertyScope.PUBLISH);
-			} catch (MqttProtocolException e) {
-				logWarn("The properties of message " + m.getId() + " can't be read, so they are not sent: " + e.getMessage());
+		MqttProperties props = propertiesOf(m);
+		long left = millisLeft(m, props);
+		if (props.getMessageExpiryInterval() != null) {
+			if (left <= 0) {
+				return null;
+			}
+			if (version >= 5) {
+				props = props.toBuilder().messageExpiryInterval((left + 999) / 1000).build();
 			}
 		}
-		return new PublishPacket(dup, qos, retain, m.getTopicName(), packetId, m.getPayload(), props);
+		return new PublishPacket(dup, qos, retain, m.getTopicName(), packetId, m.getPayload(), version >= 5 ? props : MqttProperties.EMPTY);
+	}
+
+	/** @return true if the packet is no larger than the client says it accepts */
+	private static boolean fits(ClientSession cs, byte[] data) {
+		return cs.getMaxPacketSize() <= 0 || data.length <= cs.getMaxPacketSize();
+	}
+
+	/** Removes the retained messages that have expired */
+	private void sweepRetained() {
+		for (Map.Entry<String, Long> e : retained.match("#").entrySet()) {
+			try {
+				StoredMessage m = store.readMessage(e.getValue());
+				if (m != null && isExpired(m)) {
+					store.clearRetained(e.getKey());
+					retained.clear(e.getKey());
+				}
+			} catch (IOException ex) {
+				logWarn("Could not check the retained message on " + e.getKey() + ": " + ex.getMessage());
+			}
+		}
 	}
 
 	/** Disconnects a client with a reason (MQTT 5.0 clients are told; others are just closed), after what is queued is written */
@@ -185,6 +244,12 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 				}
 			}
 			retained.load(store.getRetained());
+			willTimer = NamedExecutors.singleThreadScheduled("mqtt-will");
+			for (Map.Entry<String, Long> e : r.sessionExpiry.entrySet()) {
+				if (!r.cleanSessions.contains(e.getKey())) {
+					expiryMillis.put(e.getKey(), e.getValue());
+				}
+			}
 			for (Map.Entry<String, Long> e : r.disconnectedAt.entrySet()) {
 				if (!r.cleanSessions.contains(e.getKey())) {
 					long t = e.getValue();
@@ -198,6 +263,11 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 		} catch (IOException | RuntimeException e) {
 			store.close();
 			throw e;
+		}
+		for (Map.Entry<String, long[]> e : r.pendingWills.entrySet()) {
+			if (r.disconnectedAt.containsKey(e.getKey()) && !r.cleanSessions.contains(e.getKey())) {
+				scheduleWill(e.getKey(), e.getValue()[1]);
+			}
 		}
 		stopping = false;
 		opened = true;
@@ -214,6 +284,12 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 		online.clear();
 		offline.clear();
 		disconnectedAt.clear();
+		expiryMillis.clear();
+		pendingWills.clear();
+		if (willTimer != null) {
+			willTimer.shutdownNow();
+			willTimer = null;
+		}
 		store.close();
 		opened = false;
 	}
@@ -273,6 +349,10 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 		synchronized (connectLock) {
 			old = online.get(id);
 			SessionState state = null;
+			if (!session.isCleanStart()) {
+				// a new connection to the session before the Will Delay Interval has passed: the will is not published
+				cancelPendingWill(id);
+			}
 			if (session.isCleanStart()) {
 				discardSession(id);
 				store.createSession(id, session.isEphemeral());
@@ -296,6 +376,12 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 			}
 			offline.remove(id);
 			disconnectedAt.remove(id);
+			if (session.getExpiryMillis() >= 0) {
+				expiryMillis.put(id, session.getExpiryMillis());
+				store.setSessionExpiry(id, session.getExpiryMillis());
+			} else if (expiryMillis.remove(id) != null) {
+				store.setSessionExpiry(id, -1);
+			}
 			session.setState(state);
 			online.put(id, session);
 			if (old != null) {
@@ -305,7 +391,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 		if (old != null) {
 			logInfo("The client " + id + " connected again, so its earlier connection is closed");
 			disconnect(old, ReasonCode.SESSION_TAKEN_OVER.getCode());
-			publishWill(old);
+			publishWill(old, true);
 		}
 		return present;
 	}
@@ -338,14 +424,75 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 				logWarn("Could not record that " + id + " disconnected", e);
 			}
 		}
-		publishWill(session);
+		publishWill(session, false);
 	}
 
-	private void publishWill(ClientSession session) {
+	/** The time a session of the client may stay offline */
+	private long expiryOf(String id) {
+		Long v = expiryMillis.get(id);
+		return v != null ? v : options.getSessionExpiry();
+	}
+
+	/**
+	 * Changes the Session Expiry Interval of a connected client (MQTT 5.0 DISCONNECT); an interval of 0 makes the session end with
+	 * the connection
+	 *
+	 * @param millis already capped by the broker's setting
+	 */
+	public void updateExpiry(ClientSession session, long millis) throws IOException {
+		synchronized (connectLock) {
+			if (online.get(session.getClientId()) != session) {
+				return;
+			}
+			session.setExpiryMillis(millis);
+			session.setEphemeral(millis == 0);
+			expiryMillis.put(session.getClientId(), millis);
+			store.setSessionExpiry(session.getClientId(), millis);
+		}
+	}
+
+	/**
+	 * Publishes the will of a connection that ended without DISCONNECT, or keeps it until its Will Delay Interval has passed (or the
+	 * session ends, if that comes first)
+	 *
+	 * @param takenOver true if the connection ended because the client connected again: a delayed will is then not published
+	 */
+	private void publishWill(ClientSession session, boolean takenOver) {
 		ClientSession.Will w = session.takeWill();
 		if (w == null || stopping) {
 			return;
 		}
+		long delay = w.getDelaySeconds() * 1000L;
+		if (delay > 0 && !session.isEphemeral()) {
+			if (takenOver) {
+				return;
+			}
+			delay = Math.min(delay, expiryOf(session.getClientId()));
+			try {
+				StoredMessage m = store.putMessage(w.getTopicName(), w.getQos(), w.isRetain(), w.getPayload(),
+						PropertyBytes.toBytes(forwarded(w.getProperties()), PropertyScope.PUBLISH));
+				try {
+					synchronized (connectLock) {
+						if (online.containsKey(session.getClientId()) || !store.hasSession(session.getClientId())) {
+							return;
+						}
+						store.clearWill(session.getClientId());
+						store.setWill(session.getClientId(), m.getId(), now() + delay);
+						scheduleWill(session.getClientId(), now() + delay);
+					}
+				} finally {
+					store.endPublish(m.getId());
+				}
+			} catch (IOException e) {
+				logWarn("Could not keep the will of " + session.getClientId() + " for its delay, so it is published now", e);
+				publishNow(w, session);
+			}
+			return;
+		}
+		publishNow(w, session);
+	}
+
+	private void publishNow(ClientSession.Will w, ClientSession session) {
 		try {
 			publishInternal(w.getTopicName(), w.getQos(), w.isRetain(), w.getPayload(), null, forwarded(w.getProperties()), null);
 		} catch (IOException e) {
@@ -353,9 +500,82 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 		}
 	}
 
+	/** Holds connectLock or runs at start. Schedules the will of the client for the wall-clock time */
+	private void scheduleWill(String id, long fireAt) {
+		ScheduledExecutorService t = willTimer;
+		if (t == null) {
+			return;
+		}
+		long wait = Math.max(0, fireAt - now());
+		ScheduledFuture<?> f = t.schedule(() -> {
+			try {
+				fireWill(id);
+			} catch (RuntimeException | IOException e) {
+				logWarn("Could not publish the delayed will of " + id, e);
+			}
+		}, wait, TimeUnit.MILLISECONDS);
+		ScheduledFuture<?> old = pendingWills.put(id, f);
+		if (old != null) {
+			old.cancel(false);
+		}
+	}
+
+	private void fireWill(String id) throws IOException {
+		StoredMessage m = null;
+		synchronized (connectLock) {
+			if (pendingWills.remove(id) == null || online.containsKey(id)) {
+				return;
+			}
+			m = takeStoredWill(id);
+		}
+		publishStoredWill(m);
+	}
+
+	/** Reads the waiting will of the session and gives up its reference; null if there is none. Holds connectLock. */
+	private StoredMessage takeStoredWill(String id) throws IOException {
+		StoredSession s = store.loadSession(id);
+		if (s == null || s.getWillMessageId() == 0) {
+			return null;
+		}
+		StoredMessage m = store.readMessage(s.getWillMessageId());
+		store.clearWill(id);
+		return m;
+	}
+
+	private void publishStoredWill(StoredMessage m) throws IOException {
+		if (m == null || stopping) {
+			return;
+		}
+		MqttProperties props = MqttProperties.EMPTY;
+		try {
+			props = PropertyBytes.fromBytes(m.getProperties(), PropertyScope.PUBLISH);
+		} catch (MqttProtocolException e) {
+			logWarn("The properties of a delayed will can't be read, so they are not sent: " + e.getMessage());
+		}
+		publishInternal(m.getTopicName(), m.getQos(), m.isRetain(), m.getPayload(), null, props, null);
+	}
+
+	/** A new connection to the session was made: the will that waited for its delay is not published. Holds connectLock. */
+	private void cancelPendingWill(String id) throws IOException {
+		ScheduledFuture<?> f = pendingWills.remove(id);
+		if (f != null) {
+			f.cancel(false);
+			store.clearWill(id);
+		}
+	}
+
+	/** The session ends: a will that waited for its delay is published now. Holds connectLock. */
+	private void firePendingWill(String id) throws IOException {
+		ScheduledFuture<?> f = pendingWills.remove(id);
+		if (f != null) {
+			f.cancel(false);
+			publishStoredWill(takeStoredWill(id));
+		}
+	}
+
 	/** Puts an offline session's state in the cache for what is left of its time */
 	private void keep(String id, SessionState state, long disconnectedAtMillis) {
-		long left = disconnectedAtMillis + options.getSessionExpiry() - now();
+		long left = disconnectedAtMillis + expiryOf(id) - now();
 		offline.put(id, state, left * 1_000_000L, offline.generation());
 	}
 
@@ -376,6 +596,8 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 		offline.remove(id);
 		disconnectedAt.remove(id);
 		tree.removeClient(id);
+		firePendingWill(id);
+		expiryMillis.remove(id);
 		if (store.hasSession(id)) {
 			store.deleteSession(id);
 		}
@@ -387,7 +609,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 	 */
 	private SessionState offlineState(String id) throws IOException {
 		Long t = disconnectedAt.get(id);
-		if (t != null && now() - t >= options.getSessionExpiry()) {
+		if (t != null && now() - t >= expiryOf(id)) {
 			discardSession(id);
 			logInfo("The session of " + id + " has expired and is deleted");
 			return null;
@@ -432,7 +654,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 				return;
 			}
 			Long t = disconnectedAt.get(id);
-			if (t == null || now() - t < options.getSessionExpiry()) {
+			if (t == null || now() - t < expiryOf(id)) {
 				return;
 			}
 			try {
@@ -453,10 +675,11 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 		int before = disconnectedAt.size();
 		long now = now();
 		for (Map.Entry<String, Long> e : new ArrayList<>(disconnectedAt.entrySet())) {
-			if (now - e.getValue() >= options.getSessionExpiry()) {
+			if (now - e.getValue() >= expiryOf(e.getKey())) {
 				expireSession(e.getKey());
 			}
 		}
+		sweepRetained();
 		return before - disconnectedAt.size();
 	}
 
@@ -480,7 +703,15 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 						st.remove(r);
 						continue;
 					}
-					cs.send(bytes(publishPacket(cs.getProtocolVersion(), m, true, r.getQos(), r.isRetain(), r.getPacketId()), cs.getProtocolVersion()));
+					PublishPacket pp = publishPacket(cs.getProtocolVersion(), m, true, r.getQos(), r.isRetain(), r.getPacketId());
+					byte[] data = pp == null ? null : bytes(pp, cs.getProtocolVersion());
+					if (data == null || !fits(cs, data)) {
+						logDebug(() -> "Not sending message " + m.getId() + " again to " + cs + ": " + (data == null ? "it expired" : "it is larger than the client accepts"));
+						store.release(cs.getClientId(), r.getMessageId());
+						st.remove(r);
+						continue;
+					}
+					cs.send(data);
 				} else {
 					cs.send(bytes(new PubRelPacket(r.getPacketId())));
 				}
@@ -499,7 +730,7 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 				return;
 			}
 			for (SessionState.Ref r : new ArrayList<>(st.refs())) {
-				if (st.inflight() >= options.getMaxInflight()) {
+				if (st.inflight() >= Math.min(options.getMaxInflight(), cs.getReceiveMaximum())) {
 					break;
 				}
 				if (r.getState() != ReferenceState.QUEUED) {
@@ -512,9 +743,17 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 					continue;
 				}
 				int packetId = st.allocatePacketId();
+				PublishPacket pp = publishPacket(cs.getProtocolVersion(), m, false, r.getQos(), r.isRetain(), packetId);
+				byte[] data = pp == null ? null : bytes(pp, cs.getProtocolVersion());
+				if (data == null || !fits(cs, data)) {
+					logDebug(() -> "Not sending message " + m.getId() + " to " + id + ": " + (data == null ? "it expired" : "it is larger than the client accepts"));
+					store.release(id, r.getMessageId());
+					st.remove(r);
+					continue;
+				}
 				store.updateReference(id, r.getMessageId(), ReferenceState.SENT, packetId);
 				st.sent(r, packetId);
-				cs.send(bytes(publishPacket(cs.getProtocolVersion(), m, false, r.getQos(), r.isRetain(), packetId), cs.getProtocolVersion()));
+				cs.send(data);
 			}
 		}
 	}
@@ -609,7 +848,13 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 				}
 				int qos = Math.min(granted.get(i), m.getQos());
 				if (qos == 0) {
-					session.sendOptional(bytes(publishPacket(session.getProtocolVersion(), m, false, 0, true, 0), session.getProtocolVersion()));
+					PublishPacket pp = publishPacket(session.getProtocolVersion(), m, false, 0, true, 0);
+					if (pp != null) {
+						byte[] data = bytes(pp, session.getProtocolVersion());
+						if (fits(session, data)) {
+							session.sendOptional(data);
+						}
+					}
 				} else {
 					enqueue(session.getClientId(), m, qos, true);
 				}
@@ -684,6 +929,10 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 		StoredMessage m = stored;
 		boolean mine = false;
 		int matched = 0;
+		if (stored != null && isExpired(stored)) {
+			// it waited for its PUBREL longer than its Message Expiry Interval
+			return 0;
+		}
 		byte[] propBytes = PropertyBytes.toBytes(props, PropertyScope.PUBLISH);
 		MqttProperties sendProps = props;
 		if (stored != null && stored.getProperties().length > 0) {
@@ -720,7 +969,9 @@ public class MqttBroker extends BaseObject implements AutoCloseable {
 							if (qos0[v] == null) {
 								qos0[v] = bytes(new PublishPacket(false, 0, false, topicName, 0, payload, v >= 5 ? sendProps : MqttProperties.EMPTY), v);
 							}
-							if (!s.sendOptional(qos0[v])) {
+							if (!fits(s, qos0[v])) {
+								logDebug(() -> "A message on " + topicName + " is larger than " + id + " accepts: left out");
+							} else if (!s.sendOptional(qos0[v])) {
 								logDebug(() -> "Left a message on " + topicName + " out for " + id + ", which is slow to read");
 							}
 						}

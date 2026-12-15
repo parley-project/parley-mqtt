@@ -28,6 +28,8 @@ import java.util.UUID;
 import us.bringardner.parley.iam.AuthenticationResult;
 import us.bringardner.parley.iam.credential.PasswordCredential;
 import us.bringardner.parley.mqtt.codec.MqttDecoder;
+import us.bringardner.parley.mqtt.codec.MqttFrameDecoder;
+import us.bringardner.parley.mqtt.codec.MqttPacketTooLargeException;
 import us.bringardner.parley.mqtt.codec.MqttProtocolException;
 import us.bringardner.parley.mqtt.packet.MqttProperties;
 import us.bringardner.parley.mqtt.packet.PropertyId;
@@ -60,6 +62,8 @@ public class MqttConnectionHandler implements INioHandler {
 	private final MqttServer server;
 	private MqttDecoder decoder = new MqttDecoder();
 	private int version = 4;
+	// MQTT 5.0 topic aliases the client has set on this connection
+	private final java.util.Map<Integer, String> aliases = new java.util.HashMap<>();
 	private ClientSession session;
 	private long keepAliveMillis;
 	private boolean refused;
@@ -78,6 +82,14 @@ public class MqttConnectionHandler implements INioHandler {
 
 	@Override
 	public void onMessage(INioConnection connection, ByteBuffer frame) throws Exception {
+		if (frame.remaining() == MqttFrameDecoder.TOO_LARGE_FRAME.length && (frame.get(frame.position()) & 0xff) == 0xF0) {
+			if (session != null && version >= 5) {
+				server.logWarn(session + " sent a packet over " + server.getMaxPacketSize() + " bytes");
+				server.getBroker().disconnect(session, ReasonCode.PACKET_TOO_LARGE.getCode());
+				return;
+			}
+			throw new MqttPacketTooLargeException("A packet is over the maximum of " + server.getMaxPacketSize());
+		}
 		if (refused) {
 			return;
 		}
@@ -108,12 +120,19 @@ public class MqttConnectionHandler implements INioHandler {
 		case PUBLISH: {
 			PublishPacket pub = (PublishPacket) p;
 			if (version >= 5) {
-				if (pub.getProperties().has(PropertyId.TOPIC_ALIAS)) {
-					disconnect(ReasonCode.TOPIC_ALIAS_INVALID, "Topic aliases are not supported yet");
-					return;
-				}
 				if (pub.getProperties().has(PropertyId.SUBSCRIPTION_IDENTIFIER)) {
 					disconnect(ReasonCode.PROTOCOL_ERROR, "A client may not send a subscription identifier in PUBLISH (MQTT-3.3.4-6)");
+					return;
+				}
+				if (pub.getProperties().has(PropertyId.TOPIC_ALIAS)) {
+					pub = resolveAlias(pub);
+					if (pub == null) {
+						return;
+					}
+				}
+				if (pub.getQos() == 2 && !session.getInbound().containsKey(pub.getPacketId())
+						&& session.getInbound().size() >= server.getMaxInflight()) {
+					disconnect(ReasonCode.RECEIVE_MAXIMUM_EXCEEDED, "More than " + server.getMaxInflight() + " QoS 2 messages wait for PUBREL");
 					return;
 				}
 			}
@@ -155,6 +174,14 @@ public class MqttConnectionHandler implements INioHandler {
 			reply(connection, new PingRespPacket());
 			break;
 		case DISCONNECT:
+			if (version >= 5 && p.getProperties().getSessionExpiryInterval() != null) {
+				long wanted = p.getProperties().getSessionExpiryInterval();
+				if (session.getExpiryMillis() == 0 && wanted != 0) {
+					disconnect(ReasonCode.PROTOCOL_ERROR, "The Session Expiry Interval may not change from 0 to more (MQTT-3.14.2-2)");
+					return;
+				}
+				broker.updateExpiry(session, cap(wanted));
+			}
 			// MQTT 5.0: the reason 0x04 asks for the will to be published anyway
 			if (p.getReasonCode() != ReasonCode.DISCONNECT_WITH_WILL_MESSAGE.getCode()) {
 				session.discardWill();
@@ -197,9 +224,24 @@ public class MqttConnectionHandler implements INioHandler {
 		// MQTT 5.0: Clean Start discards the old session; the session lasts past the connection if it has a Session Expiry Interval
 		// (the length of that time is handled with step A7b)
 		Long expiry = c.getProperties().getSessionExpiryInterval();
-		boolean ephemeral = five ? expiry == null || expiry == 0 : c.isCleanSession();
+		long grantedSeconds = 0;
+		boolean ephemeral = c.isCleanSession();
+		if (five) {
+			long asked = expiry == null ? 0 : expiry;
+			ephemeral = asked == 0;
+			grantedSeconds = cap(asked) / 1000;
+		}
 		ClientSession s = new ClientSession(clientId, c.isCleanSession(), ephemeral, level, new Link(connection),
 				server.getMaxPendingWriteBytes());
+		if (five) {
+			s.setExpiryMillis(cap(expiry == null ? 0 : expiry));
+			if (c.getProperties().getReceiveMaximum() != null) {
+				s.setReceiveMaximum(c.getProperties().getReceiveMaximum());
+			}
+			if (c.getProperties().getMaximumPacketSize() != null) {
+				s.setMaxPacketSize(c.getProperties().getMaximumPacketSize());
+			}
+		}
 		// nothing is sent to the client until CONNACK is written
 		s.setReady(false);
 		if (c.hasWill()) {
@@ -229,6 +271,17 @@ public class MqttConnectionHandler implements INioHandler {
 			MqttProperties.Builder pb = MqttProperties.builder().sharedSubscriptionAvailable(false).subscriptionIdentifierAvailable(false);
 			if (assigned) {
 				pb.assignedClientIdentifier(clientId);
+			}
+			long asked = expiry == null ? 0 : expiry;
+			if (grantedSeconds != asked) {
+				pb.sessionExpiryInterval(grantedSeconds);
+			}
+			if (server.getMaxInflight() < 65535) {
+				pb.receiveMaximum(server.getMaxInflight());
+			}
+			pb.maximumPacketSize(server.getMaxPacketSize());
+			if (server.getTopicAliasMaximum() > 0) {
+				pb.topicAliasMaximum(server.getTopicAliasMaximum());
 			}
 			reply(connection, new ConnAckPacket(present, 0, pb.build()));
 		} else {
@@ -284,6 +337,41 @@ public class MqttConnectionHandler implements INioHandler {
 		if (packet != null) {
 			connection.write(ByteBuffer.wrap(MqttBroker.bytes(packet, version)));
 		}
+	}
+
+	/** @return the Session Expiry Interval in seconds as milliseconds, capped by the broker's setting for how long a session is kept */
+	private long cap(long seconds) {
+		return Math.min(seconds * 1000L, server.getBroker().getOptions().getSessionExpiry());
+	}
+
+	/** Replaces a topic alias with the topic name it stands for, or sets it; null if the client was disconnected for misusing it */
+	private PublishPacket resolveAlias(PublishPacket pub) {
+		int alias = pub.getProperties().getTopicAlias();
+		int max = server.getTopicAliasMaximum();
+		if (alias == 0 || alias > max) {
+			disconnect(ReasonCode.TOPIC_ALIAS_INVALID, "The topic alias " + alias + " is not 1 to " + max);
+			return null;
+		}
+		String topic = pub.getTopicName();
+		if (topic.isEmpty()) {
+			topic = aliases.get(alias);
+			if (topic == null) {
+				disconnect(ReasonCode.PROTOCOL_ERROR, "The topic alias " + alias + " was not set");
+				return null;
+			}
+		} else {
+			aliases.put(alias, topic);
+		}
+		MqttProperties.Builder b = MqttProperties.builder();
+		MqttProperties props = pub.getProperties();
+		for (PropertyId id : props.ids()) {
+			if (id != PropertyId.TOPIC_ALIAS) {
+				for (Object v : props.getAll(id)) {
+					b.add(id, v);
+				}
+			}
+		}
+		return new PublishPacket(pub.isDup(), pub.getQos(), pub.isRetain(), topic, pub.getPacketId(), pub.getPayloadBytes(), b.build());
 	}
 
 	/** Tells an MQTT 5.0 client why it is disconnected, and closes the connection; an MQTT 3.1.1 client is just closed */

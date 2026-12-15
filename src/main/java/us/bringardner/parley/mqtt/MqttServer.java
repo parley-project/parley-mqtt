@@ -90,6 +90,10 @@ public class MqttServer extends NioServer {
 	public static final String PROPERTY_MAX_OFFLINE_SESSIONS = "maxOfflineSessions";
 	public static final int DEFAULT_MAX_OFFLINE_SESSIONS = MqttBrokerOptions.DEFAULT_MAX_OFFLINE_SESSIONS;
 	/** Setting: how often expired sessions are looked for */
+	/** The most topic aliases a client may use for what it publishes (MQTT 5.0); 0 turns them off */
+	public static final String PROPERTY_TOPIC_ALIAS_MAXIMUM = "topicAliasMaximum";
+	public static final int DEFAULT_TOPIC_ALIAS_MAXIMUM = 10;
+
 	/** Which protocol versions a client may ask for: "both", "3.1.1" or "5.0" */
 	public static final String PROPERTY_PROTOCOL_VERSIONS = "protocolVersions";
 	public static final String DEFAULT_PROTOCOL_VERSIONS = "both";
@@ -115,6 +119,7 @@ public class MqttServer extends NioServer {
 	private Integer maxOfflineSessions;
 	private Long sweepInterval;
 	private String protocolVersions;
+	private Integer topicAliasMaximum;
 
 	/** A server that makes its own broker from the dataStore setting */
 	public MqttServer() {
@@ -261,6 +266,16 @@ public class MqttServer extends NioServer {
 
 	public void setMaxOfflineSessions(int v) {
 		maxOfflineSessions = v;
+	}
+
+	/** @return the most topic aliases (0 to 65535) a MQTT 5.0 client may use; 0 if they are off */
+	public int getTopicAliasMaximum() {
+		Integer v = topicAliasMaximum;
+		return Math.max(0, Math.min(65535, v != null ? v : getIntProperty(propertyName(PROPERTY_TOPIC_ALIAS_MAXIMUM), DEFAULT_TOPIC_ALIAS_MAXIMUM)));
+	}
+
+	public void setTopicAliasMaximum(int v) {
+		topicAliasMaximum = v;
 	}
 
 	/** @return "both", "3.1.1" or "5.0" */
@@ -500,6 +515,15 @@ public class MqttServer extends NioServer {
 				.allowed("both", "3.1.1", "5.0")
 				.setter(value -> setProtocolVersions(value))
 				.getter(this::getProtocolVersions)
+				.build());
+		ret.add(SettingDescriptor.builder(PROPERTY_TOPIC_ALIAS_MAXIMUM, SettingType.WHOLE_NUMBER)
+				.label("Most topic aliases per client")
+				.description("MQTT 5.0 clients may replace a long topic name with a number, up to this many for one connection. 0 turns them off.")
+				.defaultValue(String.valueOf(DEFAULT_TOPIC_ALIAS_MAXIMUM))
+				.min(0).max(65535)
+				.advanced(true)
+				.setter(value -> setTopicAliasMaximum(Integer.parseInt(value.trim())))
+				.getter(() -> String.valueOf(getTopicAliasMaximum()))
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_SWEEP_INTERVAL, SettingType.TIME_SPAN)
 				.label("Look for expired sessions every")

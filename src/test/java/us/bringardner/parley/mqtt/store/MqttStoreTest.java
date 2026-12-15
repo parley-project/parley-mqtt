@@ -491,6 +491,37 @@ class MqttStoreTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "memory", "local" })
+	void aSessionExpiryAndADelayedWillSurviveARestartAndACompaction(String kind) throws Exception {
+		FileSource root = newRoot(kind);
+		MqttStore s = openStore(root, false);
+		s.createSession("w", false);
+		s.setSessionExpiry("w", 5000L);
+		StoredMessage will = s.putMessage("will/t", 1, false, bytes(4, 7));
+		s.setWill("w", will.getId(), 987654321L);
+		s.endPublish(will.getId());
+		// a busy log is compacted: the expiry and the will must be written again
+		for (int i = 0; i < 300; i++) {
+			StoredMessage m = s.putMessage("t", 1, false, bytes(4, 1));
+			s.queue("w", m.getId(), 1);
+			s.endPublish(m.getId());
+			s.release("w", m.getId());
+		}
+		MqttStore again = reopen(s, root);
+		StoredSession ss = again.loadSession("w");
+		assertEquals(5000L, ss.getSessionExpiry());
+		assertEquals(will.getId(), ss.getWillMessageId());
+		assertEquals(987654321L, ss.getWillFireAt());
+		assertTrue(messageFileExists(root, will.getId()), "the will message is kept");
+
+		// clearing the will releases the message
+		again.clearWill("w");
+		assertEquals(0, again.loadSession("w").getWillMessageId());
+		assertFalse(messageFileExists(root, will.getId()));
+		assertEquals(5000L, again.loadSession("w").getSessionExpiry());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "memory", "local" })
 	void aBusyLogIsCompacted(String kind) throws Exception {
 		FileSource root = newRoot(kind);
 		MqttStore s = openStore(root, false);
