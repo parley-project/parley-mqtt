@@ -136,7 +136,7 @@ public class MqttServer extends NioServer {
 	 * Runs the broker as a service or a standalone process ({@link ServerMain}): one server, which opens the broker kept in the
 	 * {@code parley.mqtt.dataStore} when it starts and closes it when it stops. It listens on {@code parley.mqtt.port} and on the
 	 * {@code parley.mqtt.listeners}; for a TLS port set {@code parley.mqtt.secure} (the own port) or name a listener with secure
-	 * true, and the key store. The own port has to be set: nothing is opened by default. A key store that can't be used stops the start.
+	 * true, and the key store. The own port is {@value #DEFAULT_PORT} unless set, and it is required: the start fails if it can't be opened. A key store that can't be used stops the start.
 	 */
 	public static void main(String[] args) throws Exception {
 		ServerMain.run("MqttServer", args, MqttServer::createServices);
@@ -145,12 +145,6 @@ public class MqttServer extends NioServer {
 	/** The server {@link #main} runs, set up from the system properties; it is not started */
 	static List<ServerMain.Service> createServices() {
 		MqttServer server = new MqttServer();
-		String port = server.getProperty(server.propertyName(PROPERTY_PORT));
-		if (port == null || port.trim().isEmpty()) {
-			throw new IllegalStateException("No MQTT port is configured: set " + server.propertyName(PROPERTY_PORT) + " (with "
-					+ server.propertyName(PROPERTY_SECURE) + "=true and a key store for TLS), and " + server.propertyName(PROPERTY_LISTENERS)
-					+ " for more ports");
-		}
 		return List.of(ServerMain.service(server, "MQTT server"));
 	}
 

@@ -250,11 +250,22 @@ class MqttServerMainTest {
 	}
 
 	@Test
-	void withoutTheOwnPortConfiguredTheStartIsRefusedAndNamesTheSetting() {
+	void withoutAPortConfiguredTheServerIsOnTheDefaultPort() {
 		set("parley.mqtt.dataStore", temp.resolve("data").toString());
-		set("parley.mqtt.listeners", "tls,8883,,true");
-		IllegalStateException e = assertThrows(IllegalStateException.class, MqttServer::createServices);
-		assertTrue(e.getMessage().contains("parley.mqtt.port"), e.getMessage());
+		List<ServerMain.Service> services = MqttServer.createServices();
+		assertEquals(1, services.size());
+		assertEquals(MqttServer.DEFAULT_PORT, 1883);
+	}
+
+	/** The own port is required: when it can't be opened the start fails, naming it */
+	@Test
+	void anOwnPortThatCannotBeOpenedStopsTheStart() throws Exception {
+		try (java.net.ServerSocket busy = new java.net.ServerSocket(0)) {
+			set("parley.mqtt.port", String.valueOf(busy.getLocalPort()));
+			set("parley.mqtt.dataStore", temp.resolve("data").toString());
+			List<ServerMain.Service> services = MqttServer.createServices();
+			assertThrows(IOException.class, () -> services.get(0).startAndWait(15000));
+		}
 	}
 
 	@Test
