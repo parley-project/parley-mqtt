@@ -449,6 +449,16 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 	}
 
 	/** @return true while the broker has accepted the connection and it has not ended */
+	/**
+	 * @return the bytes waiting to be written to the broker; 0 when not connected. A sender of QoS 0 messages, which are not
+	 *         acknowledged, can wait for this to fall so it does not run ahead of the connection
+	 */
+	public long getPendingWriteBytes() {
+		Connection c = established();
+		INioConnection n = c == null ? null : c.con;
+		return n == null ? 0 : n.getPendingWriteBytes();
+	}
+
 	public boolean isConnected() {
 		return established() != null;
 	}
