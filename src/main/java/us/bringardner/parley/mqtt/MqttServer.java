@@ -32,11 +32,12 @@ import us.bringardner.parley.core.util.Durations;
 import us.bringardner.parley.files.FileSource;
 import us.bringardner.parley.mqtt.codec.MqttFrameDecoder;
 import us.bringardner.parley.net.sasl.SaslMechanisms;
-import us.bringardner.parley.net.nio.NioServer;
+import us.bringardner.parley.net.server.ParleyServer;
+import us.bringardner.parley.mqtt.codec.MqttHubDecoder;
 import us.bringardner.parley.net.server.ServerMain;
 
 /**
- * An MQTT 3.1.1 and 5.0 server. It listens on its own port ({@code port}, 1883) and, as any NioServer, on the
+ * An MQTT 3.1.1 and 5.0 server. It listens on its own port ({@code port}, 1883) and, as any ParleyServer (a server on a hub), on the
  * listeners of its {@code listeners} setting, so one server and one {@link MqttBroker} can serve a plain port and a
  * TLS port: {@code parley.mqtt.port=1883} and {@code parley.mqtt.listeners=tls,8883,,true}. The {@code secure} setting
  * makes the own port TLS (a TLS-only broker is {@code port=8883} and {@code secure=true}), and the key store settings
@@ -46,15 +47,15 @@ import us.bringardner.parley.net.server.ServerMain;
  * it requires, and closes it when it stops. Given a broker (the constructor), it uses that one and
  * leaves opening and closing it to the caller.
  * <p>
- * Settings, with the prefix {@code parley.mqtt}: port (1883) and the other settings of NioServer,
+ * Settings, with the prefix {@code parley.mqtt}: port (1883) and the other settings of ParleyServer,
  * and {@value #PROPERTY_SYNC_WRITES}, {@value #PROPERTY_ALLOW_ANONYMOUS}, {@value #PROPERTY_MAX_PACKET_SIZE},
- * {@value #PROPERTY_CONNECT_TIMEOUT}, {@value #PROPERTY_HANDLER_THREADS} and
- * {@value #PROPERTY_MAX_PENDING_WRITE_BYTES}. Users are checked by the server's user registry
+ * {@value #PROPERTY_CONNECT_TIMEOUT} and
+ * {@value #PROPERTY_MAX_PENDING_WRITE_BYTES}. The hub decides which thread handles a connection's packets, which arrive one at a time and in order. Users are checked by the server's user registry
  * (the {@code authenticationProvider} setting).
  *
  * @author Tony Bringardner
  */
-public class MqttServer extends NioServer {
+public class MqttServer extends ParleyServer {
 
 	public static final int DEFAULT_PORT = 1883;
 	public static final String PROPERTY_PREFIX = "parley.mqtt";
@@ -71,9 +72,6 @@ public class MqttServer extends NioServer {
 	/** Setting: how long a connection has to send CONNECT; 0 for no limit */
 	public static final String PROPERTY_CONNECT_TIMEOUT = "connectTimeout";
 	public static final long DEFAULT_CONNECT_TIMEOUT = 30000;
-	/** Setting: how many threads handle the packets of all connections */
-	public static final String PROPERTY_HANDLER_THREADS = "handlerThreads";
-	public static final int DEFAULT_HANDLER_THREADS = 16;
 	/** Setting: a QoS 0 message is not sent to a client while more than this many bytes wait to be written to it */
 	public static final String PROPERTY_MAX_PENDING_WRITE_BYTES = "maxPendingWriteBytes";
 	public static final long DEFAULT_MAX_PENDING_WRITE_BYTES = 1024 * 1024;
@@ -111,14 +109,12 @@ public class MqttServer extends NioServer {
 
 	private MqttBroker broker;
 	private boolean ownsBroker;
-	private ExecutorService ownExecutor;
 	private ScheduledExecutorService sweeper;
 
 	private Boolean syncWrites;
 	private Boolean allowAnonymous;
 	private Integer maxPacketSize;
 	private Long connectTimeout;
-	private Integer handlerThreads;
 	private Long maxPendingWriteBytes;
 	private Integer maxInflight;
 	private Integer maxQueuedMessages;
@@ -161,13 +157,21 @@ public class MqttServer extends NioServer {
 		setName("MQTT server");
 		setPropertyPrefix(PROPERTY_PREFIX);
 		this.broker = broker;
-		setHandlerFactory(() -> new MqttConnectionHandler(this));
-		setDecoderFactory(() -> new MqttFrameDecoder(getMaxPacketSize()));
+		setProcessorFactory((connection, session) -> {
+			connection.setDecoder(new MqttHubDecoder(getMaxPacketSize()));
+			return new MqttConnectionHandler(this, session);
+		});
 	}
 
 	/** @return the broker, or null if this server makes its own and has not started */
 	public synchronized MqttBroker getBroker() {
 		return broker;
+	}
+
+	/** A client may stay connected and silent for as long as it likes (keep alive 0): the server's idle time does not apply */
+	@Override
+	protected long getDefaultMaxIdleTime() {
+		return 0;
 	}
 
 	@Override
@@ -188,10 +192,6 @@ public class MqttServer extends NioServer {
 				if (why != null) {
 					return why;
 				}
-			}
-			if (getHandlerExecutor() == null) {
-				ownExecutor = Executors.newFixedThreadPool(Math.max(1, getHandlerThreads()), NamedThreadFactory.numbered("mqtt-handler-"));
-				setHandlerExecutor(ownExecutor);
 			}
 		}
 		return null;
@@ -425,25 +425,6 @@ public class MqttServer extends NioServer {
 	@Override
 	protected void afterRun() {
 		super.afterRun();
-		ExecutorService executor;
-		synchronized (this) {
-			executor = ownExecutor;
-			ownExecutor = null;
-			if (executor != null) {
-				setHandlerExecutor(null);
-			}
-		}
-		if (executor != null) {
-			executor.shutdown();
-			try {
-				if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
-					executor.shutdownNow();
-				}
-			} catch (InterruptedException e) {
-				executor.shutdownNow();
-				Thread.currentThread().interrupt();
-			}
-		}
 		closeBroker();
 	}
 
@@ -484,15 +465,6 @@ public class MqttServer extends NioServer {
 
 	public void setConnectTimeout(long milliSeconds) {
 		connectTimeout = milliSeconds;
-	}
-
-	public int getHandlerThreads() {
-		Integer v = handlerThreads;
-		return Math.max(1, v != null ? v : getIntProperty(propertyName(PROPERTY_HANDLER_THREADS), DEFAULT_HANDLER_THREADS));
-	}
-
-	public void setHandlerThreads(int v) {
-		handlerThreads = v;
 	}
 
 	public long getMaxPendingWriteBytes() {
@@ -537,15 +509,6 @@ public class MqttServer extends NioServer {
 				.min(0)
 				.setter(value -> setConnectTimeout(Durations.parse(value)))
 				.getter(() -> Durations.format(getConnectTimeout()))
-				.build());
-		ret.add(SettingDescriptor.builder(PROPERTY_HANDLER_THREADS, SettingType.WHOLE_NUMBER)
-				.label("Handler threads")
-				.description("How many threads handle the packets of all connections. The packets of one connection are always handled one at a time, in order.")
-				.defaultValue(String.valueOf(DEFAULT_HANDLER_THREADS))
-				.min(1)
-				.advanced(true)
-				.setter(value -> setHandlerThreads(Integer.parseInt(value.trim())))
-				.getter(() -> String.valueOf(getHandlerThreads()))
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_MAX_PENDING_WRITE_BYTES, SettingType.WHOLE_NUMBER)
 				.label("Most bytes waiting for a client")

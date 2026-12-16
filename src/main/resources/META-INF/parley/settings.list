@@ -9,7 +9,6 @@ parley.mqtt.syncWrites
 parley.mqtt.allowAnonymous
 parley.mqtt.maxPacketSize
 parley.mqtt.connectTimeout
-parley.mqtt.handlerThreads
 parley.mqtt.maxPendingWriteBytes
 parley.mqtt.maxInflight
 parley.mqtt.maxQueuedMessages

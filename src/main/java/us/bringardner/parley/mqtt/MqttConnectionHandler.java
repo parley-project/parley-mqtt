@@ -47,13 +47,14 @@ import us.bringardner.parley.mqtt.packet.UnsubAckPacket;
 import us.bringardner.parley.mqtt.packet.UnsubscribePacket;
 import us.bringardner.parley.mqtt.packet.PubRelPacket;
 import us.bringardner.parley.mqtt.session.ClientSession;
-import us.bringardner.parley.net.nio.INioConnection;
+import us.bringardner.parley.core.hub.HubConnection;
+import us.bringardner.parley.core.hub.HubProcessor;
+import us.bringardner.parley.net.server.ParleySession;
 import us.bringardner.parley.net.sasl.ISaslMechanism;
 import us.bringardner.parley.net.sasl.ISaslServer;
 import us.bringardner.parley.net.sasl.SaslStep;
 import us.bringardner.parley.net.sasl.ServerSaslAuthenticator;
 import us.bringardner.parley.mqtt.packet.AuthPacket;
-import us.bringardner.parley.net.nio.INioHandler;
 
 /**
  * Handles the packets of one connection. The framework runs a connection's handler calls one at a
@@ -61,11 +62,12 @@ import us.bringardner.parley.net.nio.INioHandler;
  *
  * @author Tony Bringardner
  */
-public class MqttConnectionHandler implements INioHandler {
+public class MqttConnectionHandler implements HubProcessor {
 
 	private static final long KEEP_ALIVE_GRACE_PERCENT = 150;
 
 	private final MqttServer server;
+	private final ParleySession login;
 	private MqttDecoder decoder = new MqttDecoder();
 	private int version = 4;
 	// MQTT 5.0 topic aliases the client has set on this connection
@@ -85,20 +87,43 @@ public class MqttConnectionHandler implements INioHandler {
 	private long keepAliveMillis;
 	private boolean refused;
 
-	public MqttConnectionHandler(MqttServer server) {
+	/**
+	 * @param login the server's session of the connection: who is asking, the login attempts and the user registry
+	 */
+	public MqttConnectionHandler(MqttServer server, ParleySession login) {
 		this.server = server;
+		this.login = login;
 	}
 
-	@Override
-	public void onConnect(INioConnection connection) throws Exception {
-		long timeout = server.getConnectTimeout();
-		if (timeout > 0) {
-			connection.setDeadline(timeout);
+	/** An exception a packet's handling threw that is not a RuntimeException, passed on to {@link #onError} */
+	private static final class Failure extends RuntimeException {
+		private static final long serialVersionUID = 1L;
+
+		Failure(Throwable cause) {
+			super(cause);
 		}
 	}
 
 	@Override
-	public void onMessage(INioConnection connection, ByteBuffer frame) throws Exception {
+	public void onConnect(HubConnection connection) {
+		long timeout = server.getConnectTimeout();
+		if (timeout > 0) {
+			connection.setDeadline(System.currentTimeMillis() + timeout);
+		}
+	}
+
+	@Override
+	public void onMessage(HubConnection connection, Object message) {
+		try {
+			handle(connection, (ByteBuffer) message);
+		} catch (RuntimeException e) {
+			throw e;
+		} catch (Exception e) {
+			throw new Failure(e);
+		}
+	}
+
+	private void handle(HubConnection connection, ByteBuffer frame) throws Exception {
 		if (frame.remaining() == MqttFrameDecoder.TOO_LARGE_FRAME.length && (frame.get(frame.position()) & 0xff) == 0xFF) {
 			if (session != null && version >= 5) {
 				server.logWarn(session + " sent a packet over " + server.getMaxPacketSize() + " bytes");
@@ -134,7 +159,7 @@ public class MqttConnectionHandler implements INioHandler {
 			return;
 		}
 		if (keepAliveMillis > 0) {
-			connection.setDeadline(keepAliveMillis);
+			connection.setDeadline(System.currentTimeMillis() + keepAliveMillis);
 		}
 		MqttBroker broker = server.getBroker();
 		switch (p.getType()) {
@@ -218,7 +243,7 @@ public class MqttConnectionHandler implements INioHandler {
 		}
 	}
 
-	private void connect(INioConnection connection, ConnectPacket c) throws IOException {
+	private void connect(HubConnection connection, ConnectPacket c) throws IOException {
 		int level = c.getProtocolLevel();
 		if (!server.isProtocolSupported(level)) {
 			// a client that asks for 5.0 is answered in 5.0, any other in 3.1.1
@@ -256,7 +281,7 @@ public class MqttConnectionHandler implements INioHandler {
 	 *
 	 * @param method the Authentication Method the client connected with, or null
 	 */
-	private void finishConnect(INioConnection connection, ConnectPacket c, String clientId, boolean assigned, String method) throws IOException {
+	private void finishConnect(HubConnection connection, ConnectPacket c, String clientId, boolean assigned, String method) throws IOException {
 		int level = c.getProtocolLevel();
 		boolean five = level == 5;
 		MqttRedirector redirector = server.getRedirector();
@@ -311,9 +336,9 @@ public class MqttConnectionHandler implements INioHandler {
 		long seconds = c.getKeepAliveSeconds();
 		keepAliveMillis = seconds * 1000 * KEEP_ALIVE_GRACE_PERCENT / 100;
 		if (keepAliveMillis > 0) {
-			connection.setDeadline(keepAliveMillis);
+			connection.setDeadline(System.currentTimeMillis() + keepAliveMillis);
 		} else {
-			connection.clearDeadline();
+			connection.setDeadline(0);
 		}
 		if (five) {
 			MqttProperties.Builder pb = MqttProperties.builder();
@@ -351,16 +376,16 @@ public class MqttConnectionHandler implements INioHandler {
 	}
 
 	/** @return null if the client may connect, else the return code to refuse it with */
-	private ConnectReturnCode authenticate(INioConnection connection, ConnectPacket c) {
+	private ConnectReturnCode authenticate(HubConnection connection, ConnectPacket c) {
 		String user = c.getUserName();
 		if (user == null) {
 			return server.isAllowAnonymous() ? null : ConnectReturnCode.NOT_AUTHORIZED;
 		}
 		byte[] raw = c.getPassword();
 		char[] password = raw == null ? new char[0] : new String(raw, StandardCharsets.UTF_8).toCharArray();
-		PasswordCredential credential = new PasswordCredential(user, password, connection.getRequester());
+		PasswordCredential credential = new PasswordCredential(user, password, login.getRequester());
 		try {
-			AuthenticationResult result = connection.authenticate(credential);
+			AuthenticationResult result = login.authenticate(credential);
 			switch (result.getStatus()) {
 			case AUTHENTICATED:
 				return null;
@@ -383,20 +408,20 @@ public class MqttConnectionHandler implements INioHandler {
 	}
 
 	/** Refuses a MQTT 5.0 client with a reason code (and properties), then closes after CONNACK is written */
-	private void refuse5(INioConnection connection, int reasonCode, MqttProperties properties) throws IOException {
+	private void refuse5(HubConnection connection, int reasonCode, MqttProperties properties) throws IOException {
 		refused = true;
 		pendingConnect = null;
-		connection.write(ByteBuffer.wrap(MqttBroker.bytes(new ConnAckPacket(false, reasonCode, properties), 5)));
+		connection.write(MqttBroker.bytes(new ConnAckPacket(false, reasonCode, properties), 5));
 		connection.closeAfterFlush();
 	}
 
 	// ------------------------------------------------------------------ enhanced authentication
 
-	private void startEnhanced(INioConnection connection, ConnectPacket c, String clientId, boolean assigned) throws IOException {
+	private void startEnhanced(HubConnection connection, ConnectPacket c, String clientId, boolean assigned) throws IOException {
 		String method = c.getProperties().getAuthenticationMethod();
 		// AUTH is a MQTT 5.0 packet: from here on the packets are read as such
 		decoder = new MqttDecoder(5);
-		ServerSaslAuthenticator auth = new ServerSaslAuthenticator(server, connection);
+		ServerSaslAuthenticator auth = new ServerSaslAuthenticator(server, login);
 		ISaslMechanism mechanism = server.getSaslMechanisms().find(method);
 		try {
 			if (mechanism == null || !server.getSaslMechanisms().offered(auth, connection.isSecure()).contains(mechanism.getName())) {
@@ -420,7 +445,7 @@ public class MqttConnectionHandler implements INioHandler {
 	}
 
 	/** A packet from a client whose CONNECT waits for the exchange: only AUTH with the same method continues it */
-	private void continueEnhanced(INioConnection connection, MqttPacket p) throws IOException {
+	private void continueEnhanced(HubConnection connection, MqttPacket p) throws IOException {
 		if (!(p instanceof AuthPacket) || p.getReasonCode() != ReasonCode.CONTINUE_AUTHENTICATION.getCode() || !methodMatches(p)) {
 			refuse5(connection, ReasonCode.PROTOCOL_ERROR.getCode(), MqttProperties.EMPTY);
 			return;
@@ -435,7 +460,7 @@ public class MqttConnectionHandler implements INioHandler {
 	}
 
 	/** An AUTH packet from a connected client: re-authentication (MQTT 5.0, 4.12.1) */
-	private void reauthenticate(INioConnection connection, AuthPacket p) throws IOException {
+	private void reauthenticate(HubConnection connection, AuthPacket p) throws IOException {
 		String used = enhancedMethod;
 		if (used == null || !methodMatches(p)) {
 			disconnect(ReasonCode.PROTOCOL_ERROR, "AUTH needs the Authentication Method the client connected with");
@@ -448,7 +473,7 @@ public class MqttConnectionHandler implements INioHandler {
 				disconnect(ReasonCode.BAD_AUTHENTICATION_METHOD, "The method " + used + " is not offered any more");
 				return;
 			}
-			saslAuth = new ServerSaslAuthenticator(server, connection);
+			saslAuth = new ServerSaslAuthenticator(server, login);
 			sasl = mechanism.newServer(saslAuth);
 			saslRounds = 0;
 			reauthenticating = true;
@@ -460,16 +485,16 @@ public class MqttConnectionHandler implements INioHandler {
 		}
 	}
 
-	private void sendAuth(INioConnection connection, int reasonCode, byte[] data) throws IOException {
+	private void sendAuth(HubConnection connection, int reasonCode, byte[] data) throws IOException {
 		MqttProperties.Builder b = MqttProperties.builder().authenticationMethod(enhancedMethod);
 		if (data != null && data.length > 0) {
 			b.authenticationData(data);
 		}
-		connection.write(ByteBuffer.wrap(MqttBroker.bytes(new AuthPacket(reasonCode, b.build()), 5)));
+		connection.write(MqttBroker.bytes(new AuthPacket(reasonCode, b.build()), 5));
 	}
 
 	/** Takes the next step of the exchange: a challenge goes to the client, an end finishes the connect or the re-authentication */
-	private void advance(INioConnection connection, SaslStep step) throws IOException {
+	private void advance(HubConnection connection, SaslStep step) throws IOException {
 		switch (step.getKind()) {
 		case CHALLENGE:
 			if (++saslRounds > us.bringardner.parley.net.sasl.SaslServerDriver.MAX_ROUNDS) {
@@ -508,13 +533,13 @@ public class MqttConnectionHandler implements INioHandler {
 					return;
 				}
 				// a wrong SCRAM proof or an unknown user: counted as a refused login
-				connection.refuseLogin(enhancedMethod + " failed: " + step.getReason());
+				login.refuseLogin(enhancedMethod + " failed: " + step.getReason());
 			}
 			failExchange(connection, ReasonCode.NOT_AUTHORIZED);
 		}
 	}
 
-	private void failExchange(INioConnection connection, ReasonCode code) throws IOException {
+	private void failExchange(HubConnection connection, ReasonCode code) throws IOException {
 		sasl = null;
 		saslAuth = null;
 		reauthenticating = false;
@@ -525,15 +550,15 @@ public class MqttConnectionHandler implements INioHandler {
 		}
 	}
 
-	private void refuse(INioConnection connection, ConnectReturnCode code) throws IOException {
+	private void refuse(HubConnection connection, ConnectReturnCode code) throws IOException {
 		refused = true;
-		connection.write(ByteBuffer.wrap(MqttBroker.bytes(new ConnAckPacket(false, code), version)));
+		connection.write(MqttBroker.bytes(new ConnAckPacket(false, code), version));
 		connection.closeAfterFlush();
 	}
 
-	private void reply(INioConnection connection, MqttPacket packet) throws IOException {
+	private void reply(HubConnection connection, MqttPacket packet) throws IOException {
 		if (packet != null) {
-			connection.write(ByteBuffer.wrap(MqttBroker.bytes(packet, version)));
+			connection.write(MqttBroker.bytes(packet, version));
 		}
 	}
 
@@ -580,7 +605,7 @@ public class MqttConnectionHandler implements INioHandler {
 
 	/** A connection past its keep alive (or connect time) is closed; an MQTT 5.0 client is told why */
 	@Override
-	public void onDeadline(INioConnection connection) throws Exception {
+	public void onDeadline(HubConnection connection) {
 		if (session != null && version >= 5) {
 			server.getBroker().disconnect(session, ReasonCode.KEEP_ALIVE_TIMEOUT.getCode());
 		} else {
@@ -590,17 +615,22 @@ public class MqttConnectionHandler implements INioHandler {
 
 	/** The keep alive deadline and the connect timeout close the connection; the idle time does not apply */
 	@Override
-	public void onIdle(INioConnection connection) throws Exception {
+	public void onIdle(HubConnection connection) {
 	}
 
 	@Override
-	public void onError(INioConnection connection, Throwable error) {
-		String who = session == null ? "A connection from " + connection.getRemoteAddress() : String.valueOf(session);
+	public void onError(HubConnection connection, Throwable error) {
+		if (error instanceof Failure || error instanceof java.io.UncheckedIOException) {
+			error = error.getCause();
+		}
+		String who = session == null ? "A connection from " + login.getRemoteAddress() : String.valueOf(session);
 		server.logWarn(who + " is closed because of an error: " + error);
+		// the hub only reports a failure of a packet's handling: ending the connection is this protocol's rule
+		connection.close();
 	}
 
 	@Override
-	public void onClose(INioConnection connection) {
+	public void onClose(HubConnection connection) {
 		if (session != null) {
 			MqttBroker broker = server.getBroker();
 			if (broker != null) {
@@ -610,9 +640,9 @@ public class MqttConnectionHandler implements INioHandler {
 	}
 
 	private static class Link implements ClientSession.Link {
-		private final INioConnection connection;
+		private final HubConnection connection;
 
-		Link(INioConnection connection) {
+		Link(HubConnection connection) {
 			this.connection = connection;
 		}
 
@@ -623,7 +653,7 @@ public class MqttConnectionHandler implements INioHandler {
 
 		@Override
 		public long getPendingBytes() {
-			return connection.getPendingWriteBytes();
+			return connection.getPendingBytes();
 		}
 
 		@Override
