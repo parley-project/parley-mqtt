@@ -479,7 +479,6 @@ public class MqttServer extends ParleyServer {
 	@Override
 	public List<SettingDescriptor> getSettingDescriptors() {
 		List<SettingDescriptor> ret = super.getSettingDescriptors();
-		ret.add(dataStoreDescriptor());
 		ret.add(SettingDescriptor.builder(PROPERTY_SYNC_WRITES, SettingType.TRUE_FALSE)
 				.label("Sync writes")
 				.description("Make each change to the message store durable before the client is answered, so an acknowledged message survives a power failure. Off is faster and can lose recent messages.")
