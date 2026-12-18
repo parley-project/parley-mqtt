@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import us.bringardner.parley.core.NamedExecutors;
 import us.bringardner.parley.core.NamedThreadFactory;
 import us.bringardner.parley.core.setting.SettingDescriptor;
+import us.bringardner.parley.core.setting.SettingSections;
 import us.bringardner.parley.core.setting.SettingType;
 import us.bringardner.parley.core.util.Durations;
 import us.bringardner.parley.files.FileSource;
@@ -480,6 +481,7 @@ public class MqttServer extends ParleyServer {
 	public List<SettingDescriptor> getSettingDescriptors() {
 		List<SettingDescriptor> ret = super.getSettingDescriptors();
 		ret.add(SettingDescriptor.builder(PROPERTY_SYNC_WRITES, SettingType.TRUE_FALSE)
+				.section("Message queues")
 				.label("Sync writes")
 				.description("Make each change to the message store durable before the client is answered, so an acknowledged message survives a power failure. Off is faster and can lose recent messages.")
 				.defaultValue(String.valueOf(DEFAULT_SYNC_WRITES))
@@ -487,6 +489,7 @@ public class MqttServer extends ParleyServer {
 				.getter(() -> String.valueOf(isSyncWrites()))
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_ALLOW_ANONYMOUS, SettingType.TRUE_FALSE)
+				.section(SettingSections.LOGINS)
 				.label("Allow anonymous")
 				.description("Let a client connect without a user name. Off: a client without one is refused as not authorized.")
 				.defaultValue(String.valueOf(DEFAULT_ALLOW_ANONYMOUS))
@@ -494,6 +497,7 @@ public class MqttServer extends ParleyServer {
 				.getter(() -> String.valueOf(isAllowAnonymous()))
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_MAX_PACKET_SIZE, SettingType.WHOLE_NUMBER)
+				.section("Protocol")
 				.label("Largest packet")
 				.description("The largest packet, in bytes, a client may send. A larger one ends the connection.")
 				.defaultValue(String.valueOf(DEFAULT_MAX_PACKET_SIZE))
@@ -502,6 +506,7 @@ public class MqttServer extends ParleyServer {
 				.getter(() -> String.valueOf(getMaxPacketSize()))
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_CONNECT_TIMEOUT, SettingType.TIME_SPAN)
+				.section(SettingSections.TIMEOUTS)
 				.label("Connect timeout")
 				.description("How long a new connection has to send CONNECT before it is closed. 0 means no limit.")
 				.defaultValue(Durations.format(DEFAULT_CONNECT_TIMEOUT))
@@ -510,6 +515,7 @@ public class MqttServer extends ParleyServer {
 				.getter(() -> Durations.format(getConnectTimeout()))
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_MAX_PENDING_WRITE_BYTES, SettingType.WHOLE_NUMBER)
+				.section("Message queues")
 				.label("Most bytes waiting for a client")
 				.description("A message that may be left out (QoS 0) is not sent to a client while more than this many bytes wait to be written to it, because it is slow to read.")
 				.defaultValue(String.valueOf(DEFAULT_MAX_PENDING_WRITE_BYTES))
@@ -519,6 +525,7 @@ public class MqttServer extends ParleyServer {
 				.getter(() -> String.valueOf(getMaxPendingWriteBytes()))
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_MAX_INFLIGHT, SettingType.WHOLE_NUMBER)
+				.section("Message queues")
 				.label("Most messages in flight")
 				.description("The most QoS 1 and 2 messages sent to one client and not yet acknowledged. More wait in the client's queue.")
 				.defaultValue(String.valueOf(DEFAULT_MAX_INFLIGHT))
@@ -527,6 +534,7 @@ public class MqttServer extends ParleyServer {
 				.getter(() -> String.valueOf(getMaxInflight()))
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_MAX_QUEUED_MESSAGES, SettingType.WHOLE_NUMBER)
+				.section("Message queues")
 				.label("Most queued messages")
 				.description("The most QoS 1 and 2 messages held for one client, sent or not. A client that is offline keeps its queue.")
 				.defaultValue(String.valueOf(DEFAULT_MAX_QUEUED_MESSAGES))
@@ -535,6 +543,7 @@ public class MqttServer extends ParleyServer {
 				.getter(() -> String.valueOf(getMaxQueuedMessages()))
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_QUEUE_FULL_POLICY, SettingType.CHOICE)
+				.section("Message queues")
 				.label("When a queue is full")
 				.description("dropOldest drops the oldest message not yet sent, dropNewest does not queue the new one, reject is dropNewest for MQTT 3.1.1 (which cannot tell the publisher). Each drop is logged.")
 				.defaultValue(DEFAULT_QUEUE_FULL_POLICY)
@@ -543,6 +552,7 @@ public class MqttServer extends ParleyServer {
 				.getter(this::getQueueFullPolicy)
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_SESSION_EXPIRY, SettingType.TIME_SPAN)
+				.section("Sessions")
 				.label("Session lifetime")
 				.description("How long a client may be offline before its session, with its subscriptions and queue, is deleted.")
 				.defaultValue(Durations.format(DEFAULT_SESSION_EXPIRY))
@@ -551,6 +561,7 @@ public class MqttServer extends ParleyServer {
 				.getter(() -> Durations.format(getSessionExpiry()))
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_MAX_OFFLINE_SESSIONS, SettingType.WHOLE_NUMBER)
+				.section("Sessions")
 				.label("Most offline sessions in memory")
 				.description("The most sessions of clients that are not connected kept in memory. The others are read from the store when the client connects.")
 				.defaultValue(String.valueOf(DEFAULT_MAX_OFFLINE_SESSIONS))
@@ -560,6 +571,7 @@ public class MqttServer extends ParleyServer {
 				.getter(() -> String.valueOf(getMaxOfflineSessions()))
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_PROTOCOL_VERSIONS, SettingType.CHOICE)
+				.section("Protocol")
 				.label("MQTT versions accepted")
 				.description("The versions of MQTT a client may ask for on this port: both, 3.1.1 or 5.0. A client that asks for another gets the error the version says.")
 				.defaultValue(DEFAULT_PROTOCOL_VERSIONS)
@@ -568,6 +580,7 @@ public class MqttServer extends ParleyServer {
 				.getter(this::getProtocolVersions)
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_RESPONSE_INFORMATION, SettingType.TEXT)
+				.section("Protocol")
 				.label("Response information")
 				.description("MQTT 5.0 clients that ask for it are told this text in CONNACK, to use as the base of a topic for request/response messaging. Empty: nothing is sent.")
 				.defaultValue(DEFAULT_RESPONSE_INFORMATION)
@@ -576,6 +589,7 @@ public class MqttServer extends ParleyServer {
 				.getter(this::getResponseInformation)
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_TOPIC_ALIAS_MAXIMUM, SettingType.WHOLE_NUMBER)
+				.section("Protocol")
 				.label("Most topic aliases per client")
 				.description("MQTT 5.0 clients may replace a long topic name with a number, up to this many for one connection. 0 turns them off.")
 				.defaultValue(String.valueOf(DEFAULT_TOPIC_ALIAS_MAXIMUM))
@@ -585,6 +599,7 @@ public class MqttServer extends ParleyServer {
 				.getter(() -> String.valueOf(getTopicAliasMaximum()))
 				.build());
 		ret.add(SettingDescriptor.builder(PROPERTY_SWEEP_INTERVAL, SettingType.TIME_SPAN)
+				.section("Sessions")
 				.label("Look for expired sessions every")
 				.description("How often the server looks for sessions that have been offline too long. 0 means only at start.")
 				.defaultValue(Durations.format(DEFAULT_SWEEP_INTERVAL))

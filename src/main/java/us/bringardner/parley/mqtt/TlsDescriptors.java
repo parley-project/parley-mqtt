@@ -21,6 +21,7 @@ import java.util.List;
 
 import us.bringardner.parley.core.SecureBaseObject;
 import us.bringardner.parley.core.setting.SettingDescriptor;
+import us.bringardner.parley.core.setting.SettingSections;
 import us.bringardner.parley.core.setting.SettingType;
 
 /**
@@ -44,6 +45,7 @@ final class TlsDescriptors {
 	static void addTo(List<SettingDescriptor> list, SecureBaseObject o, String what, boolean fromClient) {
 		if (fromClient) {
 			list.add(SettingDescriptor.builder(SecureBaseObject.PROPERTY_SECURE, SettingType.TRUE_FALSE)
+				.section(SettingSections.TLS)
 					.label("Use TLS")
 					.description("Use TLS for " + what + ". It is all or nothing: a port is either TLS or plain.")
 					.defaultValue("false")
@@ -53,18 +55,21 @@ final class TlsDescriptors {
 		}
 		if (fromClient) {
 			list.add(SettingDescriptor.builder(SecureBaseObject.PROPERTY_KEY_STORE_NAME, SettingType.FILE_PATH)
+				.section(SettingSections.TLS)
 					.label("Key store")
 					.description("The key store file with the certificate and private key (a broker needs one for TLS; a client needs one only to send a certificate).")
 					.setter(o::setKeyStoreFileName)
 					.getter(o::getKeyStoreFileName)
 					.build());
 			list.add(SettingDescriptor.builder(SecureBaseObject.PROPERTY_PASS_PHRASE, SettingType.SECRET)
+				.section(SettingSections.TLS)
 					.label("Key store password")
 					.description("The key store's password.")
 					.setter(o::setKeyStorePassword)
 					.getter(o::getKeyStorePassword)
 					.build());
 			list.add(SettingDescriptor.builder(SecureBaseObject.PROPERTY_KEY_STORE_TYPE, SettingType.TEXT)
+				.section(SettingSections.TLS)
 					.label("Key store type")
 					.description("The type of the key store file, such as PKCS12 or JKS.")
 					.defaultValue(o.getKeyStoreType())
@@ -74,6 +79,7 @@ final class TlsDescriptors {
 					.build());
 		}
 		list.add(SettingDescriptor.builder(SecureBaseObject.PROPERTY_ALGORITHM, SettingType.TEXT)
+				.section(SettingSections.TLS)
 				.label("Key manager algorithm")
 				.description("The algorithm of the key manager factory.")
 				.defaultValue(o.getAlgorithm())
@@ -82,6 +88,7 @@ final class TlsDescriptors {
 				.getter(o::getAlgorithm)
 				.build());
 		list.add(SettingDescriptor.builder(SecureBaseObject.PROPERTY_PROTOCOL, SettingType.TEXT)
+				.section(SettingSections.TLS)
 				.label("TLS protocol")
 				.description("The protocol of the SSL context, such as TLS or TLSv1.3.")
 				.defaultValue(o.getProtocol())
