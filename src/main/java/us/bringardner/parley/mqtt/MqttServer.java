@@ -596,4 +596,13 @@ public class MqttServer extends ParleyServer {
 		TlsDescriptors.addTo(ret, this, "the broker's port", false);
 		return ret;
 	}
+
+	/** @return {@value #SHORT_NAME}: an administration tool starts the data store of this kind of server with it */
+	@Override
+	public String getShortName() {
+		return SHORT_NAME;
+	}
+
+	/** The short name of this kind of server */
+	public static final String SHORT_NAME = "mqtt";
 }
