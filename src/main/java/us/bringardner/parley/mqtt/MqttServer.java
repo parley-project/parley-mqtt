@@ -593,7 +593,7 @@ public class MqttServer extends ParleyServer {
 				.setter(value -> setSweepInterval(Durations.parse(value)))
 				.getter(() -> Durations.format(getSweepInterval()))
 				.build());
-		TlsDescriptors.addTo(ret, this, "the broker's port");
+		TlsDescriptors.addTo(ret, this, "the broker's port", false);
 		return ret;
 	}
 }

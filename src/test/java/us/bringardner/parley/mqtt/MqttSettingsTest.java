@@ -80,10 +80,10 @@ class MqttSettingsTest {
 		missing.removeAll(keys);
 		assertEquals(Set.of(), missing, "settings with no descriptor");
 		// the framework's settings are described too
-		for (String k : new String[] { "port", "dataStore", "maxIdleTime", "requireTls" }) {
+		for (String k : new String[] { "port", "dataStore", "maxIdleTime", "requireTls", "keyStoreName", "keyStorePassword", "keyStoreType" }) {
 			assertTrue(keys.contains(k), k);
 		}
-		// and the TLS settings, which the framework leaves out
+		// and the TLS settings, which the framework describes in part: the key store only, and it is listed once
 		for (String k : TLS_KEYS) {
 			assertTrue(keys.contains(k), k);
 		}

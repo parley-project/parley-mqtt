@@ -1419,7 +1419,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 				.description("The longest wait between attempts to connect again.")
 				.defaultValue(Durations.format(DEFAULT_RECONNECT_MAX_DELAY)).min(1).advanced(true)
 				.setter(v -> setReconnectMaxDelay(Durations.parse(v))).getter(() -> Durations.format(getReconnectMaxDelay())).build());
-		TlsDescriptors.addTo(ret, this, "the connection to the broker");
+		TlsDescriptors.addTo(ret, this, "the connection to the broker", true);
 		return Collections.unmodifiableList(ret);
 	}
 }
