@@ -38,18 +38,20 @@ final class TlsDescriptors {
 	 * Adds the descriptors of the TLS settings of o
 	 *
 	 * @param what what the settings are for, in the descriptions: "the broker's port" or "the connection to the broker"
-	 * @param withKeyStore false when the key store file, password and type are described already: a server describes them once, in
+	 * @param fromClient false for a server: it describes whether its port uses TLS and its key store (file, password and type) once, in
 	 *                     its base class, so they are not listed a second time
 	 */
-	static void addTo(List<SettingDescriptor> list, SecureBaseObject o, String what, boolean withKeyStore) {
-		list.add(SettingDescriptor.builder(SecureBaseObject.PROPERTY_SECURE, SettingType.TRUE_FALSE)
-				.label("Use TLS")
-				.description("Use TLS for " + what + ". It is all or nothing: a port is either TLS or plain.")
-				.defaultValue("false")
-				.setter(v -> o.setSecure(Boolean.parseBoolean(v.trim())))
-				.getter(() -> String.valueOf(o.isSecure()))
-				.build());
-		if (withKeyStore) {
+	static void addTo(List<SettingDescriptor> list, SecureBaseObject o, String what, boolean fromClient) {
+		if (fromClient) {
+			list.add(SettingDescriptor.builder(SecureBaseObject.PROPERTY_SECURE, SettingType.TRUE_FALSE)
+					.label("Use TLS")
+					.description("Use TLS for " + what + ". It is all or nothing: a port is either TLS or plain.")
+					.defaultValue("false")
+					.setter(v -> o.setSecure(Boolean.parseBoolean(v.trim())))
+					.getter(() -> String.valueOf(o.isSecure()))
+					.build());
+		}
+		if (fromClient) {
 			list.add(SettingDescriptor.builder(SecureBaseObject.PROPERTY_KEY_STORE_NAME, SettingType.FILE_PATH)
 					.label("Key store")
 					.description("The key store file with the certificate and private key (a broker needs one for TLS; a client needs one only to send a certificate).")
