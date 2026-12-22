@@ -267,6 +267,18 @@ public class MqttConnectionHandler extends AbstractEventProcessor {
 			clientId = "parley-mqtt-" + UUID.randomUUID().toString().replace("-", "");
 			assigned = true;
 		}
+		// a login, by password or by an Authentication Method, is not taken without TLS where the client's port requires it
+		boolean login = c.getUserName() != null || c.getPassword() != null
+				|| five && c.getProperties().getAuthenticationMethod() != null;
+		if (login && isRequireTls() && !connection.isSecure()) {
+			server.logInfo("A login was refused: TLS is required");
+			if (five) {
+				refuse5(connection, ReasonCode.NOT_AUTHORIZED.getCode(), MqttProperties.builder().reasonString("TLS is required").build());
+			} else {
+				refuse(connection, ConnectReturnCode.NOT_AUTHORIZED);
+			}
+			return;
+		}
 		if (five && c.getProperties().getAuthenticationMethod() != null) {
 			startEnhanced(connection, c, clientId, assigned);
 			return;
