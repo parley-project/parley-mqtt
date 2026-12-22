@@ -48,8 +48,9 @@ import us.bringardner.parley.mqtt.packet.UnsubscribePacket;
 import us.bringardner.parley.mqtt.packet.PubRelPacket;
 import us.bringardner.parley.mqtt.session.ClientSession;
 import us.bringardner.parley.core.hub.HubConnection;
-import us.bringardner.parley.core.hub.HubProcessor;
-import us.bringardner.parley.net.server.ParleySession;
+import us.bringardner.parley.net.server.AbstractEventProcessor;
+import us.bringardner.parley.mqtt.codec.MqttHubDecoder;
+import us.bringardner.parley.net.IConnection;
 import us.bringardner.parley.net.sasl.ISaslMechanism;
 import us.bringardner.parley.net.sasl.ISaslServer;
 import us.bringardner.parley.net.sasl.SaslStep;
@@ -62,12 +63,13 @@ import us.bringardner.parley.mqtt.packet.AuthPacket;
  *
  * @author Tony Bringardner
  */
-public class MqttConnectionHandler implements HubProcessor {
+public class MqttConnectionHandler extends AbstractEventProcessor {
+
+	private static final long serialVersionUID = 1L;
 
 	private static final long KEEP_ALIVE_GRACE_PERCENT = 150;
 
 	private final MqttServer server;
-	private final ParleySession login;
 	private MqttDecoder decoder = new MqttDecoder();
 	private int version = 4;
 	// MQTT 5.0 topic aliases the client has set on this connection
@@ -87,12 +89,14 @@ public class MqttConnectionHandler implements HubProcessor {
 	private long keepAliveMillis;
 	private boolean refused;
 
-	/**
-	 * @param login the server's session of the connection: who is asking, the login attempts and the user registry
-	 */
-	public MqttConnectionHandler(MqttServer server, ParleySession login) {
+	public MqttConnectionHandler(MqttServer server) {
 		this.server = server;
-		this.login = login;
+	}
+
+	@Override
+	public void setConnection(IConnection connection) {
+		super.setConnection(connection);
+		getHubConnection().setDecoder(new MqttHubDecoder(server.getMaxPacketSize()));
 	}
 
 	/** An exception a packet's handling threw that is not a RuntimeException, passed on to {@link #onError} */
@@ -383,9 +387,9 @@ public class MqttConnectionHandler implements HubProcessor {
 		}
 		byte[] raw = c.getPassword();
 		char[] password = raw == null ? new char[0] : new String(raw, StandardCharsets.UTF_8).toCharArray();
-		PasswordCredential credential = new PasswordCredential(user, password, login.getRequester());
+		PasswordCredential credential = new PasswordCredential(user, password, getRequester());
 		try {
-			AuthenticationResult result = login.authenticate(credential);
+			AuthenticationResult result = authenticate(credential);
 			switch (result.getStatus()) {
 			case AUTHENTICATED:
 				return null;
@@ -421,7 +425,7 @@ public class MqttConnectionHandler implements HubProcessor {
 		String method = c.getProperties().getAuthenticationMethod();
 		// AUTH is a MQTT 5.0 packet: from here on the packets are read as such
 		decoder = new MqttDecoder(5);
-		ServerSaslAuthenticator auth = new ServerSaslAuthenticator(server, login);
+		ServerSaslAuthenticator auth = new ServerSaslAuthenticator(server, this);
 		ISaslMechanism mechanism = server.getSaslMechanisms().find(method);
 		try {
 			if (mechanism == null || !server.getSaslMechanisms().offered(auth, connection.isSecure()).contains(mechanism.getName())) {
@@ -473,7 +477,7 @@ public class MqttConnectionHandler implements HubProcessor {
 				disconnect(ReasonCode.BAD_AUTHENTICATION_METHOD, "The method " + used + " is not offered any more");
 				return;
 			}
-			saslAuth = new ServerSaslAuthenticator(server, login);
+			saslAuth = new ServerSaslAuthenticator(server, this);
 			sasl = mechanism.newServer(saslAuth);
 			saslRounds = 0;
 			reauthenticating = true;
@@ -533,7 +537,7 @@ public class MqttConnectionHandler implements HubProcessor {
 					return;
 				}
 				// a wrong SCRAM proof or an unknown user: counted as a refused login
-				login.refuseLogin(enhancedMethod + " failed: " + step.getReason());
+				refuseLogin(enhancedMethod + " failed: " + step.getReason());
 			}
 			failExchange(connection, ReasonCode.NOT_AUTHORIZED);
 		}
@@ -623,7 +627,7 @@ public class MqttConnectionHandler implements HubProcessor {
 		if (error instanceof Failure || error instanceof java.io.UncheckedIOException) {
 			error = error.getCause();
 		}
-		String who = session == null ? "A connection from " + login.getRemoteAddress() : String.valueOf(session);
+		String who = session == null ? "A connection from " + getRemoteAddress() : String.valueOf(session);
 		server.logWarn(who + " is closed because of an error: " + error);
 		// the hub only reports a failure of a packet's handling: ending the connection is this protocol's rule
 		connection.close();

@@ -34,7 +34,6 @@ import us.bringardner.parley.files.FileSource;
 import us.bringardner.parley.mqtt.codec.MqttFrameDecoder;
 import us.bringardner.parley.net.sasl.SaslMechanisms;
 import us.bringardner.parley.net.server.ParleyServer;
-import us.bringardner.parley.mqtt.codec.MqttHubDecoder;
 import us.bringardner.parley.net.server.ServerMain;
 
 /**
@@ -158,10 +157,7 @@ public class MqttServer extends ParleyServer {
 		setName("MQTT server");
 		setPropertyPrefix(PROPERTY_PREFIX);
 		this.broker = broker;
-		setProcessorFactory((connection, session) -> {
-			connection.setDecoder(new MqttHubDecoder(getMaxPacketSize()));
-			return new MqttConnectionHandler(this, session);
-		});
+		setProcessorFactory(() -> new MqttConnectionHandler(this));
 	}
 
 	/** @return the broker, or null if this server makes its own and has not started */
