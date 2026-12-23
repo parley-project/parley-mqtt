@@ -141,6 +141,24 @@ class MqttClientTest {
 		servers.clear();
 	}
 
+	/** Longer than what a hub connection buffers by default (256 KB), and under the 1 MB packet limit */
+	@Test
+	void aLargeMessageGoesThroughTheBroker() throws Exception {
+		MqttServer s = start();
+		Inbox inbox = new Inbox();
+		MqttClient sub = client(s, "sub");
+		sub.setMessageListener(inbox);
+		sub.connectAndWait();
+		sub.subscribeAndWait("big", 1);
+		MqttClient pub = connected(s, "pub");
+		byte[] payload = new byte[900 * 1024];
+		Arrays.fill(payload, (byte) 'x');
+		for (int i = 0; i < 2; i++) {
+			pub.publish("big", payload, 1, false).get(20, TimeUnit.SECONDS);
+			assertEquals(payload.length, inbox.next().text.length());
+		}
+	}
+
 	@Test
 	void messagesFlowAtQos0() throws Exception {
 		MqttServer s = start();

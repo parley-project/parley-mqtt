@@ -31,7 +31,11 @@ import us.bringardner.parley.core.hub.HubFrame;
  */
 public class MqttHubDecoder implements HubDecoder {
 
+	/** A packet's type byte and its length, at most */
+	private static final int MAX_HEADER = 5;
+
 	private final MqttFrameDecoder frames;
+	private int needed;
 
 	public MqttHubDecoder(int maxPacketSize) {
 		frames = new MqttFrameDecoder(maxPacketSize);
@@ -47,9 +51,34 @@ public class MqttHubDecoder implements HubDecoder {
 		} catch (IOException e) {
 			throw new UncheckedIOException(e);
 		}
+		needed = 0;
 		if (frame == null) {
+			needed = packetLength(data, length);
 			return null;
 		}
 		return new HubFrame(frame, Math.max(1, in.position()));
+	}
+
+	/** A packet may be far longer than what a hub keeps by default */
+	@Override
+	public int getMaxMessageSize() {
+		return frames.getMaxPacketSize() + MAX_HEADER;
+	}
+
+	@Override
+	public int getBytesNeeded() {
+		return needed;
+	}
+
+	/** The whole length of the packet that starts data, or 0 while its length hasn't all arrived */
+	private static int packetLength(byte[] data, int length) {
+		int size = 0;
+		for (int i = 1, shift = 0; i < MAX_HEADER && i < length; i++, shift += 7) {
+			size |= (data[i] & 0x7f) << shift;
+			if ((data[i] & 0x80) == 0) {
+				return 1 + i + size;
+			}
+		}
+		return 0;
 	}
 }

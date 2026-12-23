@@ -52,6 +52,16 @@ class MqttHubDecoderTest {
 	}
 
 	@Test
+	void itSaysHowLongAPacketIsSoTheHubCanWaitForIt() {
+		MqttHubDecoder d = new MqttHubDecoder(1000);
+		assertEquals(1005, d.getMaxMessageSize());
+		assertNull(d.decode(new byte[] { 0x30 }, 1));
+		assertEquals(0, d.getBytesNeeded(), "the length hasn't arrived");
+		assertNull(d.decode(new byte[] { 0x30, (byte) 0xAC, 2, 0 }, 4));
+		assertEquals(303, d.getBytesNeeded(), "type, two bytes of length, 300 bytes");
+	}
+
+	@Test
 	void aWholePacketIsOneFrameAndUsesItsBytes() {
 		HubFrame f = new MqttHubDecoder(1000).decode(PINGREQ.clone(), 2);
 		assertNotNull(f);
