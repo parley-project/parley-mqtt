@@ -308,7 +308,7 @@ class Mqtt5ClientTest {
 		dying.setWill("w/dying", "bye".getBytes(StandardCharsets.UTF_8), 0, false, MqttProperties.builder().contentType("text/x").build());
 		dying.connectAndWait();
 		// the connection is cut without DISCONNECT
-		dying.getNioClient().close();
+		dying.dropConnection();
 		Msg m = in.next();
 		assertEquals("bye", m.text);
 		assertEquals("text/x", m.properties.getContentType());

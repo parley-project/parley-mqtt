@@ -20,6 +20,16 @@ package us.bringardner.parley.mqtt;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.SocketTimeoutException;
+import java.io.UncheckedIOException;
+import javax.net.ssl.SSLContext;
+import us.bringardner.parley.core.hub.Hubs;
+import us.bringardner.parley.core.hub.HubTlsProfile;
+import us.bringardner.parley.core.hub.HubProcessor;
+import us.bringardner.parley.core.hub.HubOwner;
+import us.bringardner.parley.core.hub.HubListener;
+import us.bringardner.parley.core.hub.HubConnection;
+import us.bringardner.parley.core.hub.Hub;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -46,6 +56,7 @@ import us.bringardner.parley.core.setting.SettingType;
 import us.bringardner.parley.core.util.Durations;
 import us.bringardner.parley.mqtt.codec.MqttDecoder;
 import us.bringardner.parley.mqtt.codec.MqttFrameDecoder;
+import us.bringardner.parley.mqtt.codec.MqttHubDecoder;
 import us.bringardner.parley.mqtt.packet.AuthPacket;
 import us.bringardner.parley.mqtt.packet.ConnAckPacket;
 import us.bringardner.parley.mqtt.packet.ConnectPacket;
@@ -69,14 +80,11 @@ import us.bringardner.parley.mqtt.packet.UnsubscribePacket;
 import us.bringardner.parley.mqtt.session.ClientState;
 import us.bringardner.parley.mqtt.session.MemoryClientState;
 import us.bringardner.parley.mqtt.session.OutboundMessage;
-import us.bringardner.parley.net.nio.INioConnection;
-import us.bringardner.parley.net.nio.INioHandler;
-import us.bringardner.parley.net.nio.NioClient;
 import us.bringardner.parley.net.sasl.ISaslClient;
 import us.bringardner.parley.net.sasl.SaslException;
 
 /**
- * An MQTT 3.1.1 client on parley-net's {@link NioClient}.
+ * An MQTT 3.1.1 client on a parley-core {@link Hub}.
  * <p>
  * <b>Calls.</b> {@link #connect()}, {@link #publish}, {@link #subscribe} and {@link #unsubscribe} return a future that completes
  * when the broker answers (CONNACK, PUBACK or PUBCOMP, SUBACK, UNSUBACK; a QoS 0 publish when it is written). The methods with the
@@ -134,7 +142,9 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 
 	private static final ThreadLocal<Boolean> IN_LISTENER = new ThreadLocal<>();
 
-	private final NioClient nio = new NioClient("mqtt-client");
+	// every connection this client makes; its threads start with the first one
+	private final Hub hub;
+	private volatile boolean verifyHostname = true;
 	private final Object lock = new Object();
 	private final Map<String, Subscription> subscriptions = new ConcurrentHashMap<>();
 	// the Subscription Identifier each subscription was made with, to make it again after a reconnect
@@ -144,7 +154,8 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 	private volatile MqttConnectionListener connectionListener = new MqttConnectionListener() {
 	};
 
-	private ExecutorService handlers;
+	// the hub's connect waits for the connection, so it is made on these threads and connect() returns at once
+	private ExecutorService connector;
 	private ScheduledExecutorService timer;
 	private Connection current;
 	private ScheduledFuture<?> reconnectTask;
@@ -181,6 +192,34 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 
 	public MqttClient() {
 		setPropertyPrefix(PROPERTY_PREFIX);
+		hub = Hubs.create(new HubOwner() {
+			@Override
+			public HubTlsProfile getTlsProfile(HubListener listener) {
+				return tlsProfile();
+			}
+		});
+	}
+
+	/** @return how a secure connection is made, or null when the SSLContext can't be */
+	private HubTlsProfile tlsProfile() {
+		SSLContext context;
+		try {
+			context = getSSLContext();
+		} catch (IOException e) {
+			logError("Can't make the SSLContext", e);
+			return null;
+		}
+		return new HubTlsProfile() {
+			@Override
+			public SSLContext getSslContext() {
+				return context;
+			}
+
+			@Override
+			public boolean isHostnameVerified() {
+				return verifyHostname;
+			}
+		};
 	}
 
 	/** @return a client with these settings, the way short programs and tests make one */
@@ -194,9 +233,30 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 
 	// ------------------------------------------------------------------ the pieces a caller may change
 
-	/** @return the underlying client, for its TLS and socket settings */
-	public NioClient getNioClient() {
-		return nio;
+	public boolean isVerifyHostname() {
+		return verifyHostname;
+	}
+
+	/**
+	 * @param verify false to accept a certificate that doesn't match the broker's host name (default true; turning it off
+	 *        is only safe with trust managers that pin the certificate)
+	 */
+	public void setVerifyHostname(boolean verify) {
+		verifyHostname = verify;
+	}
+
+	/**
+	 * Cuts the connection without sending DISCONNECT, so the broker publishes the will, as when the network fails. The
+	 * client connects again if {@link #isReconnect()}.
+	 */
+	public void dropConnection() {
+		Connection c;
+		synchronized (lock) {
+			c = current;
+		}
+		if (c != null) {
+			c.closeQuietly();
+		}
 	}
 
 	/** Sets where QoS 1 and 2 state is kept; before the first connect */
@@ -455,8 +515,8 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 	 */
 	public long getPendingWriteBytes() {
 		Connection c = established();
-		INioConnection n = c == null ? null : c.con;
-		return n == null ? 0 : n.getPendingWriteBytes();
+		HubConnection n = c == null ? null : c.con;
+		return n == null ? 0 : n.getPendingBytes();
 	}
 
 	public boolean isConnected() {
@@ -541,29 +601,22 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		} catch (ExecutionException | TimeoutException | RuntimeException e) {
 			logDebug(() -> "Closing without a clean disconnect: " + e);
 		}
-		ExecutorService h;
+		ExecutorService connects;
 		ScheduledExecutorService t;
 		synchronized (lock) {
 			closed = true;
-			h = handlers;
+			connects = connector;
 			t = timer;
-			handlers = null;
+			connector = null;
 			timer = null;
 		}
 		if (t != null) {
 			t.shutdownNow();
 		}
-		nio.close();
-		if (h != null) {
-			h.shutdown();
-			try {
-				if (!h.awaitTermination(10, TimeUnit.SECONDS)) {
-					h.shutdownNow();
-				}
-			} catch (InterruptedException e) {
-				h.shutdownNow();
-				Thread.currentThread().interrupt();
-			}
+		hub.close();
+		if (connects != null) {
+			// a connect under way fails, or its connection is closed when it is made
+			connects.shutdown();
 		}
 	}
 
@@ -576,37 +629,37 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 
 	/** Holds lock */
 	private Connection startConnection(boolean automatic) {
-		if (handlers == null) {
-			handlers = Executors.newFixedThreadPool(2, NamedThreadFactory.numbered("mqtt-client-handler-"));
+		if (connector == null) {
+			connector = Executors.newCachedThreadPool(NamedThreadFactory.numbered("mqtt-client-connect-"));
 		}
 		if (timer == null) {
 			timer = NamedExecutors.singleThreadScheduled("mqtt-client-timer");
 		}
 		Connection c = new Connection(automatic);
 		current = c;
-		try {
-			nio.setSecure(isSecure());
-			if (isSecure()) {
-				nio.setSSLContext(getSSLContext());
-			}
-			nio.setConnectTimeout((int) Math.min(Integer.MAX_VALUE, getConnectTimeout()));
-			nio.setHandlerExecutor(handlers);
-			nio.setDecoderFactory(MqttFrameDecoder::new);
-			String useHost = getHost();
-			int usePort = getPort();
-			if (redirectHost != null) {
-				useHost = redirectHost;
-				usePort = redirectPort;
-				redirectHost = null;
-			}
-			nio.connect(useHost, usePort, c).whenComplete((con, error) -> {
-				if (error != null) {
-					c.lost(error instanceof java.util.concurrent.CompletionException && error.getCause() != null ? error.getCause() : error);
-				}
-			});
-		} catch (IOException | RuntimeException e) {
-			c.lost(e);
+		String useHost = getHost();
+		int usePort = getPort();
+		if (redirectHost != null) {
+			useHost = redirectHost;
+			usePort = redirectPort;
+			redirectHost = null;
 		}
+		String toHost = useHost;
+		int toPort = usePort;
+		boolean secure = isSecure();
+		long timeout = getConnectTimeout();
+		c.tls = secure;
+		connector.execute(() -> {
+			try {
+				HubConnection made = hub.connect(toHost, toPort, secure, n -> c, timeout);
+				if (c.ended) {
+					// disconnected or closed while connecting
+					made.close();
+				}
+			} catch (IOException | RuntimeException e) {
+				c.lost(e);
+			}
+		});
 		return c;
 	}
 
@@ -653,7 +706,7 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 	}
 
 	/** One attempt at a connection, from its start to its end */
-	private class Connection implements INioHandler {
+	private class Connection implements HubProcessor {
 		final boolean automatic;
 		final CompletableFuture<Boolean> connAck = new CompletableFuture<>();
 		final CompletableFuture<Void> closedFuture = new CompletableFuture<>();
@@ -661,7 +714,9 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		final Map<Integer, Pending<Void>> unsubs = new ConcurrentHashMap<>();
 		final int level = getProtocolVersion();
 		final MqttDecoder decoder = new MqttDecoder(level);
-		volatile INioConnection con;
+		volatile HubConnection con;
+		// TLS from the first byte: the hub starts it after onConnect, so the connection can't be asked then
+		volatile boolean tls;
 		volatile boolean accepted;
 		volatile boolean refused;
 		volatile boolean redirected;
@@ -683,16 +738,18 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		}
 
 		void send(MqttPacket p) throws IOException {
-			INioConnection c = con;
+			HubConnection c = con;
 			if (c == null || !c.isOpen()) {
 				throw new IOException("The connection is closed");
 			}
-			c.write(MqttBroker.bytes(p, level));
+			// the array is made for this write, so the hub needn't copy it
+			byte[] bytes = MqttBroker.bytes(p, level);
+			c.writeNoCopy(bytes, 0, bytes.length);
 			lastSent = System.currentTimeMillis();
 		}
 
 		void closeQuietly() {
-			INioConnection c = con;
+			HubConnection c = con;
 			if (c != null) {
 				c.close();
 			}
@@ -739,8 +796,26 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		}
 
 		@Override
-		public void onConnect(INioConnection connection) throws Exception {
+		public void onConnect(HubConnection connection) {
 			con = connection;
+			if (ended) {
+				connection.close();
+				return;
+			}
+			connection.setDecoder(new MqttHubDecoder(MqttFrameDecoder.DEFAULT_MAX_PACKET_SIZE));
+			long timeout = getConnectTimeout();
+			if (tls && timeout > 0) {
+				// the hub's connect timeout ends with the TCP connect: this one covers the TLS handshake
+				connection.setDeadline(System.currentTimeMillis() + timeout);
+			}
+			try {
+				sendConnect();
+			} catch (IOException | RuntimeException e) {
+				failedEvent(connection, e);
+			}
+		}
+
+		private void sendConnect() throws IOException {
 			String id = getClientId();
 			if (level >= 5 && (id == null || id.isEmpty()) && !isCleanSession() && assignedClientId != null) {
 				// a kept session made for a client with no ID is found again by the ID the broker gave it
@@ -790,10 +865,24 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		}
 
 		@Override
-		public void onMessage(INioConnection connection, ByteBuffer frame) throws Exception {
+		public void onMessage(HubConnection connection, Object message) {
 			if (ended) {
 				return;
 			}
+			try {
+				received(connection, (ByteBuffer) message);
+			} catch (IOException | RuntimeException e) {
+				failedEvent(connection, e);
+			}
+		}
+
+		/** An event that fails ends the connection */
+		private void failedEvent(HubConnection connection, Exception e) {
+			onError(connection, e);
+			connection.close();
+		}
+
+		private void received(HubConnection connection, ByteBuffer frame) throws IOException {
 			MqttPacket p = decoder.decode(frame);
 			switch (p.getType()) {
 			case CONNACK:
@@ -1076,18 +1165,21 @@ public class MqttClient extends SecureBaseObject implements AutoCloseable {
 		}
 
 		@Override
-		public void onIdle(INioConnection connection) {
-			// the client's own keep alive decides
+		public void onDeadline(HubConnection connection) {
+			if (connection.getTlsProtocol() == null) {
+				onError(connection, new SocketTimeoutException("The TLS handshake took more than " + getConnectTimeout() + " ms"));
+				connection.close();
+			}
 		}
 
 		@Override
-		public void onError(INioConnection connection, Throwable error) {
-			lastError = error;
-			logWarn("The connection to " + getHost() + ":" + getPort() + " failed: " + error);
+		public void onError(HubConnection connection, Throwable error) {
+			lastError = error instanceof UncheckedIOException ? error.getCause() : error;
+			logWarn("The connection to " + getHost() + ":" + getPort() + " failed: " + lastError);
 		}
 
 		@Override
-		public void onClose(INioConnection connection) {
+		public void onClose(HubConnection connection) {
 			lost(lastError);
 		}
 

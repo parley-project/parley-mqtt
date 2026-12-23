@@ -262,7 +262,7 @@ class MqttClientTest {
 		dies.setWill("will/dies", "bye".getBytes(StandardCharsets.UTF_8), 0, false);
 		dies.connectAndWait();
 		// the socket goes without DISCONNECT
-		dies.getNioClient().close();
+		dies.dropConnection();
 		assertEquals("bye", in.next().text);
 
 		MqttClient polite = client(s, "polite");
