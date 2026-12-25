@@ -32,6 +32,7 @@ import java.util.List;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 
 import us.bringardner.parley.files.FileSource;
 import us.bringardner.parley.files.memory.MemoryFileSourceFactory;
@@ -61,6 +62,7 @@ import us.bringardner.parley.net.server.FileUserRegistry;
  *
  * @author Tony Bringardner
  */
+@Tag("smoke")
 class MqttServerTest {
 
 	private final List<MqttServer> servers = new ArrayList<>();
